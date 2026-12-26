@@ -1,0 +1,206 @@
+namespace linsolve
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-6 * std.f64.max(1.0, b.abs()) }
+
+test "a small linear model, with duals" {
+    let m = Model.new("furniture")
+    let desks = m.var("desks")
+    let chairs = m.var("chairs")
+    let wood = m.constrain("wood", desks.times(4.0).plus(chairs.times(3.0)).le(240.0))
+    let hours = m.constrain("hours", desks.times(2.0).plus(chairs).le(100.0))
+    m.maximize(desks.times(7.0).plus(chairs.times(5.0)))
+    let s = m.solve()
+    assert s.status == .Optimal
+    assert near(s.objective, 410.0)
+    assert near(s.value(desks), 30.0)
+    assert near(s.value(chairs), 40.0)
+    assert near(s.dual(wood), 1.5)
+    assert near(s.dual(hours), 0.5)
+    assert near(s.reduced_cost(desks), 0.0)
+    assert near(s.row_value(hours), 100.0)
+    assert s.gap() == 0.0
+}
+
+test "minimising with every kind of constraint" {
+    let m = Model.new("mix")
+    let x = m.vars("x", 3, upper: 10.0)
+    let free = m.var("free", lower: -INF)
+    m.constrain("sum", sum(x).equals(12.0))
+    m.constrain("range", x[0].minus(x[1]).between(-2.0, 2.0))
+    m.constrain("link", free.ge_expr(x[2].minus(5.0f64)))
+    m.minimize(sum([x[i].times(i.to_f64() + 1.0) for i in 0..3u64]).plus(free))
+    let s = m.solve()
+    assert s.status == .Optimal
+    // x = (7, 5, 0) costs 17 and lets free fall to -5.
+    assert near(s.objective, 12.0)
+    assert near(s.value(free), -5.0)
+}
+
+test "a knapsack with whole numbers" {
+    let value: Vec<f64> = [60.0, 100.0, 120.0, 40.0]
+    let weight: Vec<f64> = [10.0, 20.0, 30.0, 9.0]
+    let m = Model.new("knapsack")
+    let take = m.vars("take", 4, kind: .Binary)
+    m.constrain("capacity", dot(weight, take).le(50.0))
+    m.maximize(dot(value, take))
+    let s = m.solve()
+    assert s.status == .Optimal
+    assert near(s.objective, 220.0)
+    assert s.is_on(take[1]) && s.is_on(take[2]) && !s.is_on(take[0])
+    assert s.whole(take[1]) == 1
+}
+
+test "variables by key" {
+    let foods = ["oats", "milk"]
+    let m = Model.new("diet")
+    let buy = m.vars_by("buy", foods)
+    m.constrain("energy", buy.at("oats").times(110.0).plus(buy.at("milk").times(160.0)).ge(800.0))
+    m.minimize(buy.at("oats").times(3.0).plus(buy.at("milk").times(9.0)))
+    let s = m.solve()
+    assert near(s.value(buy.at("oats")), 800.0 / 110.0)
+    assert buy.find("bread") is .None
+    assert m.var_names[1] == "buy[milk]"
+
+    let routes = m.vars_by("ship", [("oslo", 1u64), ("bergen", 2u64)])
+    assert m.var_names[routes.at(("bergen", 2)).index.to_u64()] == "ship[(bergen, 2)]"
+}
+
+test "infeasible and unbounded models" {
+    let m = Model.new("no")
+    let x = m.var("x", upper: 1.0)
+    let c = m.constrain("too much", x.ge(2.0))
+    m.minimize(x)
+    let s = m.solve()
+    assert s.status == .Infeasible
+    assert !s.has_solution()
+    assert s.gap() == INF
+
+    m.drop_row(c)
+    assert m.solve().status == .Optimal
+    m.set_bounds(x, 0.0, INF)
+    m.maximize(x)
+    assert m.solve().status == .Unbounded
+
+    let n = m.integer("n")
+    m.maximize(n)
+    assert m.solve().status == .Unbounded
+    m.constrain("parity", n.times(2.0).equals(3.0))
+    assert m.solve().status == .Infeasible
+}
+
+test "a model can be changed and solved again" {
+    let m = Model.new("again")
+    let x = m.integer("x")
+    let y = m.integer("y", upper: 3.0)
+    let cap = m.constrain("cap", x.times(2.0).plus(y.times(3.0)).le(12.0))
+    m.maximize(x.plus(y.times(2.0)))
+    let first = m.solve()
+    assert near(first.objective, 7.0)
+    m.set_row_bounds(cap, -INF, 15.0)
+    m.start_from(first)
+    assert near(m.solve().objective, 9.0)
+    m.fix(y, 1.0)
+    assert near(m.solve().objective, 8.0)
+}
+
+test "constants and repeated variables" {
+    let m = Model.new("merge")
+    let x = m.var("x", upper: 5.0)
+    let r = m.constrain("r", x.plus(x).plus(1.0f64).le(7.0))
+    m.maximize(x.plus(10.0f64))
+    let s = m.solve()
+    assert near(s.value(x), 3.0)
+    assert near(s.objective, 13.0)
+    assert m.rows.nonzeros() == 1
+    assert near(s.row_value(r), 6.0)
+    assert near(s.eval(x.times(2.0).minus(1.0f64)), 5.0)
+}
+
+test "a model without constraints, and one without variables" {
+    let m = Model.new("empty")
+    let s = m.solve()
+    assert s.status == .Optimal
+    assert s.objective == 0.0
+    let x = m.integer("x", lower: -2.5, upper: 2.5)
+    m.minimize(x)
+    assert near(m.solve().objective, -2.0)
+}
+
+test "MPS text survives a round trip" {
+    let m = Model.new("trip")
+    let x = m.var("x", lower: -INF, upper: 4.0)
+    let y = m.integer("y", lower: 1.0)
+    let z = m.binary("z")
+    let w = m.var("w", lower: -INF)
+    m.constrain("a", x.plus(y.times(2.5)).between(-3.0, 9.0))
+    m.constrain("b", y.plus(z.times(4.0)).ge(2.0))
+    m.constrain("c", w.minus(x).equals(1.5))
+    m.maximize(x.plus(y.times(0.1)).minus(z).plus(w).plus(3.0f64))
+    let copy = read_mps(m.to_mps())?
+    assert copy.name == "trip"
+    assert copy.sense == .Maximize
+    assert copy.var_names[1] == "y"
+    assert copy.integer[1] && copy.integer[2] && !copy.integer[0]
+    assert near(copy.solve().objective, m.solve().objective)
+    assert copy.to_mps() == m.to_mps()
+}
+
+test "LP text reads well" {
+    let m = Model.new("show")
+    let x = m.var("x", upper: 4.0)
+    let y = m.integer("y")
+    m.constrain("cap", x.plus(y.times(3.0)).le(10.0))
+    m.maximize(x.times(2.0).minus(y))
+    assert m.to_lp() == "maximize\n  obj: 2 x - y\nsubject to\n  cap: x + 3 y <= 10\nbounds\n  0 <= x <= 4\ngeneral\n  y\nend\n"
+}
+
+test "MPS errors name the line" {
+    let bad = "NAME t\nROWS\n N obj\n L c\nCOLUMNS\n x c abc\nENDATA\n"
+    let got = try { read_mps(bad)?; 0 } catch { ParseError { line, .. } => line }
+    assert got == 6
+}
+
+test "limits stop the search and keep what was found" {
+    // Splitting numbers into two equal halves: no solver proves this one quickly.
+    let m = Model.new("halves")
+    let size: Vec<f64> = [(1000 + (i * 7919) % 9973).to_f64() for i in 0..60u64]
+    let left = m.vars("left", 60, kind: .Binary)
+    let miss = m.var("miss")
+    let total: f64 = 0.0
+    for v in size { total += v }
+    m.constrain("over", dot(size, left).minus(miss).le(total / 2.0 - 0.25))
+    m.constrain("under", dot(size, left).plus(miss).ge(total / 2.0 - 0.25))
+    m.minimize(miss)
+    let s = m.solve(node_limit: 50)
+    assert s.status == .NodeLimit
+    assert s.nodes <= 60
+    assert s.bound <= s.objective || !s.has_solution()
+    let t = m.solve(time_limit: 0.2)
+    assert t.status == .TimeLimit
+    assert t.seconds < 5.0
+}
+
+test "a parallel solve through the model" {
+    let m = Model.new("pick")
+    let take = m.vars("take", 30, kind: .Binary)
+    m.constrain("room", sum([take[i].times((3 + i * i % 17).to_f64()) for i in 0..30u64]).le(90.0))
+    m.maximize(sum([take[i].times((5 + i * 7 % 23).to_f64()) for i in 0..30u64]))
+    let one = m.solve(gap: 0.0)
+    provide { std.tasks.PoolTasks } {
+        let many = m.solve_parallel(gap: 0.0)
+        assert many.status == .Optimal
+        assert near(many.objective, one.objective)
+    }
+}
+
+test "root reduced costs do not fix too much when objectives are whole" {
+    let weight: Vec<Vec<f64>> = [[22.0, 20.0, 25.0], [8.0, 8.0, 22.0], [5.0, 17.0, 5.0], [23.0, 22.0, 17.0], [25.0, 15.0, 6.0], [15.0, 5.0, 16.0], [7.0, 24.0, 25.0], [22.0, 16.0, 25.0], [17.0, 10.0, 22.0], [19.0, 21.0, 14.0], [7.0, 12.0, 7.0], [22.0, 5.0, 17.0]]
+    let cost: Vec<Vec<f64>> = [[18.0, 40.0, 22.0], [49.0, 43.0, 18.0], [10.0, 38.0, 25.0], [28.0, 30.0, 16.0], [44.0, 32.0, 47.0], [27.0, 44.0, 16.0], [29.0, 29.0, 38.0], [19.0, 42.0, 12.0], [12.0, 34.0, 46.0], [47.0, 27.0, 43.0], [25.0, 19.0, 27.0], [25.0, 42.0, 19.0]]
+    let room: Vec<f64> = [51.0, 46.0, 53.0]
+    let m = Model.new("assignment")
+    let x = m.vars2("x", weight.len(), room.len(), kind: .Binary)
+    for j in 0..weight.len() { m.constrain("once[$j]", sum(x[j]).equals(1.0)) }
+    for i in 0..room.len() { m.constrain("room[$i]", sum_over(weight.len(), { j => x[j][i].times(weight[j][i]) }).le(room[i])) }
+    m.minimize(sum_over(weight.len(), { j => dot(cost[j], x[j]) }))
+    assert near(m.solve().objective, 336.0)
+}

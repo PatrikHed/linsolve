@@ -1,0 +1,583 @@
+/// A bounded simplex solver that keeps its basis between solves.
+///
+/// Row `i` gets a slack so that `A x + s = 0`, with `-row_upper <= s <= -row_lower`. Variable
+/// `j < n` is column `j`, and `n + i` is the slack of row `i`. `solve` runs the dual simplex and
+/// cleans up with the primal one; see `dual.blood` and `primal.blood`.
+namespace linsolve.lp
+
+/// Where a variable sits.
+pub const BASIC: u8 = 0
+pub const AT_LOWER: u8 = 1
+pub const AT_UPPER: u8 = 2
+/// Nonbasic at zero with no bounds.
+pub const FREE: u8 = 3
+/// Nonbasic with equal bounds.
+pub const FIXED: u8 = 4
+
+@derive(Copy, Eq, Show) pub enum Status {
+    Optimal
+    Infeasible
+    Unbounded
+    /// The objective cannot end below `cutoff`.
+    Cutoff
+    IterationLimit
+    TimeLimit
+    /// Numerical trouble that refactorisation did not cure.
+    Trouble
+}
+
+pub struct Simplex {
+    pub n: u64
+    pub m: u64
+    /// The scaled matrix by columns and by rows.
+    pub a: Sparse
+    pub ar: Sparse
+    /// `x = scale * scaled x`, for columns and then slacks.
+    pub scale: Vec<f64>
+    /// Scaled costs: as given, and as currently perturbed or shifted.
+    pub true_cost: Vec<f64>
+    pub cost: Vec<f64>
+    pub lower: Vec<f64>
+    pub upper: Vec<f64>
+    pub x: Vec<f64>
+    /// Reduced costs.
+    pub d: Vec<f64>
+    pub state: Vec<u8>
+    /// The basic variable of each slot.
+    pub head: Vec<u32>
+    pub factor: Factor
+    /// Dual steepest edge weight and squared primal infeasibility of each slot.
+    pub weight: Vec<f64>
+    pub infeas: Vec<f64>
+    /// The slots that may be infeasible, and whether each slot is on the list.
+    pub suspects: Vec<u32>
+    pub suspected: Vec<bool>
+    /// Devex weights of nonbasic variables, for the primal simplex.
+    pub devex: Vec<f64>
+    pub noise: Vec<f64>
+    // Work vectors: a row of B^-1, the pivot row, the entering column, and two more solves.
+    pub rho: SVec
+    pub row: SVec
+    pub aq: SVec
+    pub tau: SVec
+    pub flip: SVec
+    // Running averages of the result densities.
+    pub dens_rho: f64
+    pub dens_row: f64
+    pub dens_aq: f64
+    pub dens_tau: f64
+    // Ratio test candidates.
+    pub cand: Vec<u32>
+    pub cand_a: Vec<f64>
+    pub cand_d: Vec<f64>
+    pub groups: Vec<u64>
+    pub group_max: Vec<f64>
+    /// Whether `cost` differs from `true_cost`.
+    pub shifted: bool
+    /// Whether this solve has already perturbed the costs.
+    pub perturbed: bool
+    /// Whether `factor` matches `head`.
+    pub factored: bool
+    pub iterations: u64
+    /// `solve` stops with `.Cutoff` once the objective is proved to end at or above this.
+    pub cutoff: f64
+    pub iteration_limit: u64
+    /// A `std.perf.now_ns` time.
+    pub deadline: u64
+    pub primal_tol: f64
+    pub dual_tol: f64
+    /// Whether the dual simplex may perturb costs before it starts.
+    pub perturb: bool
+    /// Dual objective in the scaled problem, kept current by the dual simplex.
+    pub dual_objective: f64
+}
+
+/// Powers of two that bring the entries of each row and column near one.
+priv fn scale_factors(p: Problem) -> (Vec<f64>, Vec<f64>) {
+    let n = p.col_count()
+    let m = p.row_count()
+    let col: Vec<f64> = Vec.filled(n, 1.0)
+    let row: Vec<f64> = Vec.filled(m, 1.0)
+    let lo: f64 = INF
+    let hi: f64 = 0.0
+    for v in p.cols.value {
+        lo = std.f64.min(lo, v.abs())
+        hi = std.f64.max(hi, v.abs())
+    }
+    if lo >= 0.2 && hi <= 5.0 { return (move col, move row) }
+    for _ in 0..4u64 {
+        let rmin: Vec<f64> = Vec.filled(m, INF)
+        let rmax: Vec<f64> = Vec.filled(m, 0.0)
+        for j in 0..n {
+            for k in p.cols.start[j]..p.cols.start[j + 1] {
+                let i = p.cols.index[k].to_u64()
+                let v = p.cols.value[k].abs() * col[j]
+                rmin[i] = std.f64.min(rmin[i], v)
+                rmax[i] = std.f64.max(rmax[i], v)
+            }
+        }
+        for i in 0..m { if rmax[i] > 0.0 { row[i] = 1.0 / (rmin[i] * rmax[i]).sqrt() } }
+        for j in 0..n {
+            let cmin: f64 = INF
+            let cmax: f64 = 0.0
+            for k in p.cols.start[j]..p.cols.start[j + 1] {
+                let v = p.cols.value[k].abs() * row[p.cols.index[k].to_u64()]
+                cmin = std.f64.min(cmin, v)
+                cmax = std.f64.max(cmax, v)
+            }
+            if cmax > 0.0 { col[j] = 1.0 / (cmin * cmax).sqrt() }
+        }
+    }
+    // Finish with the largest entry of each column at one.
+    for i in 0..m { row[i] = power_of_two(row[i]) }
+    for j in 0..n {
+        let cmax: f64 = 0.0
+        for k in p.cols.start[j]..p.cols.start[j + 1] {
+            cmax = std.f64.max(cmax, p.cols.value[k].abs() * row[p.cols.index[k].to_u64()])
+        }
+        if cmax > 0.0 { col[j] = power_of_two(1.0 / cmax) }
+    }
+    (move col, move row)
+}
+
+/// The power of two nearest below `v`, from 2^-20 to 2^20.
+priv fn power_of_two(v: f64) -> f64 {
+    let p: f64 = 1.0
+    let steps: u64 = 0
+    while p > v && steps < 20 {
+        p *= 0.5
+        steps += 1
+    }
+    while p * 2.0 <= v && steps < 20 {
+        p *= 2.0
+        steps += 1
+    }
+    p
+}
+
+/// A solver for `p`, starting from the all-slack basis.
+pub fn Simplex.new(p: Problem) -> Simplex {
+    let (col, row) = scale_factors(p)
+    build(p, move col, move row)
+}
+
+/// Like `new`, with columns and rows scaled as in an earlier solver: `scale` is that solver's, for
+/// the columns and then some of the rows. A zero there, or a missing row, is worked out afresh.
+pub fn Simplex.new_scaled(p: Problem, scale: [f64]) -> Simplex {
+    let n = p.col_count()
+    let m = p.row_count()
+    let col = scale[0..n].to_vec()
+    let row: Vec<f64> = [if n + i < scale.len() && scale[n + i] > 0.0 { 1.0 / scale[n + i] } else { 0.0 } for i in 0..m]
+    let lo: Vec<f64> = Vec.filled(m, INF)
+    let hi: Vec<f64> = Vec.filled(m, 0.0)
+    for j in 0..n {
+        for k in p.cols.start[j]..p.cols.start[j + 1] {
+            let i = p.cols.index[k].to_u64()
+            let v = p.cols.value[k].abs() * col[j]
+            lo[i] = std.f64.min(lo[i], v)
+            hi[i] = std.f64.max(hi[i], v)
+        }
+    }
+    for i in 0..m { if row[i] == 0.0 { row[i] = if hi[i] > 0.0 { power_of_two(1.0 / (lo[i] * hi[i]).sqrt()) } else { 1.0 } } }
+    build(p, move col, move row)
+}
+
+priv fn build(p: Problem, move col: Vec<f64>, move row: Vec<f64>) -> Simplex {
+    let n = p.col_count()
+    let m = p.row_count()
+    let nn = n + m
+    let a = p.cols.clone()
+    for j in 0..n {
+        for k in a.start[j]..a.start[j + 1] { a.value[k] *= col[j] * row[a.index[k].to_u64()] }
+    }
+    let ar = a.transpose(m)
+    let scale: Vec<f64> = move col
+    for i in 0..m { scale.push(1.0 / row[i]) }
+    let cost: Vec<f64> = Vec.filled(nn, 0.0)
+    for j in 0..n { cost[j] = p.cost[j] * scale[j] }
+    let noise: Vec<f64> = Vec.with_capacity(nn)
+    let seed: u64 = 88_172_645_463_325_252
+    for _ in 0..nn {
+        seed = seed ^ (seed >> 12)
+        seed = seed ^ (seed << 25)
+        seed = seed ^ (seed >> 27)
+        noise.push((seed >> 12).to_f64() / 4_503_599_627_370_496.0)
+    }
+    let s = Simplex {
+        n
+        m
+        a: move a
+        ar: move ar
+        scale: move scale
+        true_cost: cost.clone()
+        cost: move cost
+        lower: Vec.filled(nn, 0.0)
+        upper: Vec.filled(nn, 0.0)
+        x: Vec.filled(nn, 0.0)
+        d: Vec.filled(nn, 0.0)
+        state: Vec.filled(nn, AT_LOWER)
+        head: [(n + i).to_u32() for i in 0..m]
+        factor: Factor.new(m)
+        weight: Vec.filled(m, 1.0)
+        infeas: Vec.filled(m, 0.0)
+        suspects: []
+        suspected: Vec.filled(m, false)
+        devex: Vec.filled(nn, 1.0)
+        noise: move noise
+        rho: SVec.new(m)
+        row: SVec.new(nn)
+        aq: SVec.new(m)
+        tau: SVec.new(m)
+        flip: SVec.new(m)
+        dens_rho: 0.05
+        dens_row: 0.05
+        dens_aq: 0.05
+        dens_tau: 0.05
+        cand: []
+        cand_a: []
+        cand_d: []
+        groups: []
+        group_max: []
+        shifted: false
+        perturbed: false
+        factored: false
+        iterations: 0
+        cutoff: INF
+        iteration_limit: std.u64.MAX
+        deadline: std.u64.MAX
+        primal_tol: 1e-7
+        dual_tol: 1e-7
+        perturb: true
+        dual_objective: 0.0
+    }
+    for j in 0..n { s.set_bounds(j, p.lower[j], p.upper[j]) }
+    for i in 0..m {
+        s.set_row_bounds(i, p.row_lower[i], p.row_upper[i])
+        s.state[n + i] = BASIC
+    }
+    s
+}
+
+/// Changes the bounds of column `j`; the basis stays.
+pub fn Simplex.set_bounds(mut s: Simplex, j: u64, lo: f64, hi: f64) {
+    s.lower[j] = lo / s.scale[j]
+    s.upper[j] = hi / s.scale[j]
+    if s.state[j] != BASIC { s.rest(j) }
+}
+
+/// Changes the bounds of row `i`; the basis stays.
+pub fn Simplex.set_row_bounds(mut s: Simplex, i: u64, lo: f64, hi: f64) {
+    let j = s.n + i
+    s.lower[j] = -hi / s.scale[j]
+    s.upper[j] = -lo / s.scale[j]
+    if s.state[j] != BASIC { s.rest(j) }
+}
+
+/// Changes the cost of column `j`.
+pub fn Simplex.set_cost(mut s: Simplex, j: u64, c: f64) {
+    s.true_cost[j] = c * s.scale[j]
+    s.cost[j] = s.true_cost[j]
+}
+
+/// Puts nonbasic `j` on a bound it has, keeping its side when it can.
+pub fn Simplex.rest(mut s: Simplex, j: u64) {
+    let lo = s.lower[j]
+    let hi = s.upper[j]
+    if lo == hi {
+        s.state[j] = FIXED
+        s.x[j] = lo
+    } else if hi < INF && (s.state[j] == AT_UPPER || lo == -INF) {
+        s.state[j] = AT_UPPER
+        s.x[j] = hi
+    } else if lo > -INF {
+        s.state[j] = AT_LOWER
+        s.x[j] = lo
+    } else {
+        s.state[j] = FREE
+        s.x[j] = 0.0
+    }
+}
+
+/// The state of every variable; enough to come back to this basis with `load_basis`.
+pub fn Simplex.save_basis(s: Simplex) -> Vec<u8> { s.state.clone() }
+
+/// Starts the next solve from `state`. Too few or too many basic variables are repaired.
+pub fn Simplex.load_basis(mut s: Simplex, state: [u8]) {
+    let head: Vec<u32> = []
+    for j in 0..s.n + s.m {
+        s.state[j] = state[j]
+        if state[j] == BASIC {
+            if head.len() < s.m { head.push(j.to_u32()) } else {
+                s.state[j] = AT_LOWER
+                s.rest(j)
+            }
+        } else {
+            s.rest(j)
+        }
+    }
+    for i in 0..s.m {
+        if head.len() == s.m { break }
+        let j = s.n + i
+        if s.state[j] != BASIC {
+            s.state[j] = BASIC
+            head.push(j.to_u32())
+        }
+    }
+    s.head = move head
+    for r in 0..s.m { s.weight[r] = 1.0 }
+    s.factored = false
+}
+
+/// A solved basis with its values and edge weights, for coming back to it exactly.
+pub struct Snapshot {
+    pub x: Vec<f64>
+    pub d: Vec<f64>
+    pub state: Vec<u8>
+    pub head: Vec<u32>
+    pub weight: Vec<f64>
+    pub factor: Option<Factor>
+}
+
+pub fn Simplex.snapshot(s: Simplex) -> Snapshot {
+    Snapshot { x: s.x.clone(), d: s.d.clone(), state: s.state.clone(), head: s.head.clone(), weight: s.weight.clone(), factor: if s.factored { .Some(s.factor.duplicate()) } else { .None } }
+}
+
+/// Goes back to `from`. The bounds stay as they are now.
+pub fn Simplex.restore(mut s: Simplex, from: Snapshot) {
+    for j in 0..s.n + s.m {
+        s.state[j] = from.state[j]
+        s.x[j] = from.x[j]
+        s.d[j] = from.d[j]
+        if s.state[j] != BASIC { s.rest(j) }
+    }
+    s.head = from.head.clone()
+    s.weight = from.weight.clone()
+    s.factored = false
+    if from.factor is .Some(f) {
+        s.factor.take_from(f)
+        s.factored = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+/// The value of column `j`.
+@inline pub fn Simplex.value(s: Simplex, j: u64) -> f64 { s.x[j] * s.scale[j] }
+
+/// The activity of row `i`.
+@inline pub fn Simplex.row_value(s: Simplex, i: u64) -> f64 { -(s.x[s.n + i] * s.scale[s.n + i]) }
+
+/// The reduced cost of column `j`.
+@inline pub fn Simplex.reduced_cost(s: Simplex, j: u64) -> f64 { s.d[j] / s.scale[j] }
+
+/// How much the objective changes per unit of row `i`'s bound.
+@inline pub fn Simplex.row_dual(s: Simplex, i: u64) -> f64 { -(s.d[s.n + i] / s.scale[s.n + i]) }
+
+/// The objective without the problem's offset.
+pub fn Simplex.objective(s: Simplex) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..s.n { sum += s.true_cost[j] * s.x[j] }
+    sum
+}
+
+/// A lower bound on the objective that holds for any reduced costs: each variable goes to
+/// whichever bound is cheapest. Uses the true costs, so perturbation does not spoil it.
+pub fn Simplex.safe_bound(s: Simplex) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..s.n + s.m {
+        let d = s.d[j] - (s.cost[j] - s.true_cost[j])
+        if d > 0.0 {
+            if s.lower[j] == -INF {
+                if d > 1e-9 { return -INF }
+            } else { sum += d * s.lower[j] }
+        } else if d < 0.0 {
+            if s.upper[j] == INF {
+                if d < -1e-9 { return -INF }
+            } else { sum += d * s.upper[j] }
+        }
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// Shared steps
+// ---------------------------------------------------------------------------
+
+/// Refactorises the basis and carries the edge weights to the new slots.
+pub fn Simplex.refactor(mut s: Simplex) {
+    // `row` is a scratch vector of the right length between iterations.
+    s.row.clear()
+    for r in 0..s.m { s.row.val[s.head[r].to_u64()] = s.weight[r] }
+    let old = s.head.clone()
+    s.factor.build(s.a, mut s.head)
+    s.factored = true
+    for v in s.factor.dropped {
+        let j = v.to_u64()
+        s.state[j] = if (s.x[j] - s.upper[j]).abs() < (s.x[j] - s.lower[j]).abs() { AT_UPPER } else { AT_LOWER }
+    }
+    for r in 0..s.m {
+        let j = s.head[r].to_u64()
+        s.state[j] = BASIC
+        let w = s.row.val[j]
+        s.weight[r] = if w > 0.0 { w } else { 1.0 }
+    }
+    for v in s.factor.dropped { s.rest(v.to_u64()) }
+    for v in old { s.row.val[v.to_u64()] = 0.0 }
+}
+
+/// Recomputes the basic variables from the nonbasic ones.
+pub fn Simplex.compute_primal(mut s: Simplex) {
+    s.tau.clear()
+    for j in 0..s.n {
+        if s.state[j] == BASIC { continue }
+        let v = s.x[j]
+        if v == 0.0 { continue }
+        for k in s.a.start[j]..s.a.start[j + 1] { s.tau.val[s.a.index[k].to_u64()] -= v * s.a.value[k] }
+    }
+    for i in 0..s.m { if s.state[s.n + i] != BASIC { s.tau.val[i] -= s.x[s.n + i] } }
+    s.tau.packed = false
+    s.factor.ftran(mut s.tau, 1.0, false)
+    for r in 0..s.m { s.x[s.head[r].to_u64()] = s.tau.val[r] }
+    s.tau.packed = false
+    s.tau.clear()
+}
+
+/// Recomputes every reduced cost from `cost`.
+pub fn Simplex.compute_dual(mut s: Simplex) {
+    s.tau.clear()
+    for r in 0..s.m { s.tau.val[r] = s.cost[s.head[r].to_u64()] }
+    s.tau.packed = false
+    s.factor.btran(mut s.tau, 1.0, false)
+    for j in 0..s.n {
+        if s.state[j] == BASIC {
+            s.d[j] = 0.0
+            continue
+        }
+        let v = s.cost[j]
+        for k in s.a.start[j]..s.a.start[j + 1] { v -= s.a.value[k] * s.tau.val[s.a.index[k].to_u64()] }
+        s.d[j] = v
+    }
+    for i in 0..s.m {
+        let j = s.n + i
+        s.d[j] = if s.state[j] == BASIC { 0.0 } else { s.cost[j] - s.tau.val[i] }
+    }
+    s.tau.packed = false
+    s.tau.clear()
+}
+
+/// Loads column `j` of `[A I]` into `aq`.
+pub fn Simplex.load_column(mut s: Simplex, j: u64) {
+    s.aq.clear()
+    if j >= s.n { s.aq.add((j - s.n).to_u32(), 1.0) } else {
+        for k in s.a.start[j]..s.a.start[j + 1] {
+            s.aq.idx.push(s.a.index[k])
+            s.aq.val[s.a.index[k].to_u64()] = s.a.value[k]
+        }
+    }
+}
+
+/// `row = rho^T [A I]`: the pivot row, over all variables.
+pub fn Simplex.price(mut s: Simplex) {
+    s.row.clear()
+    let share = s.rho.density()
+    if share > 0.4 {
+        // Most rows take part, so dot products over the nonbasic columns win.
+        for j in 0..s.n {
+            if s.state[j] == BASIC || s.state[j] == FIXED { continue }
+            let v: f64 = 0.0
+            for k in s.a.start[j]..s.a.start[j + 1] { v += s.a.value[k] * s.rho.val[s.a.index[k].to_u64()] }
+            if v.abs() > 1e-14 {
+                s.row.val[j] = v
+                s.row.idx.push(j.to_u32())
+            }
+        }
+    } else if s.dens_row < 0.1 {
+        for i in s.rho.idx {
+            let iu = i.to_u64()
+            let v = s.rho.val[iu]
+            for k in s.ar.start[iu]..s.ar.start[iu + 1] { s.row.add(s.ar.index[k], v * s.ar.value[k]) }
+        }
+    } else {
+        for i in s.rho.idx {
+            let iu = i.to_u64()
+            let v = s.rho.val[iu]
+            for k in s.ar.start[iu]..s.ar.start[iu + 1] { s.row.val[s.ar.index[k].to_u64()] += v * s.ar.value[k] }
+        }
+        s.row.repack(1e-14)
+    }
+    s.dens_row = 0.9 * s.dens_row + 0.1 * s.row.density()
+    for i in s.rho.idx {
+        let j = s.n + i.to_u64()
+        s.row.val[j] = s.rho.val[i.to_u64()]
+        s.row.idx.push(j.to_u32())
+    }
+}
+
+/// Puts `q` in the basis at slot `r` and the old variable on `side`.
+pub fn Simplex.exchange(mut s: Simplex, r: u64, q: u64, side: u8) {
+    let p = s.head[r].to_u64()
+    s.state[p] = if s.lower[p] == s.upper[p] { FIXED } else { side }
+    s.state[q] = BASIC
+    s.head[r] = q.to_u32()
+}
+
+pub fn Simplex.out_of_time(s: Simplex) -> bool {
+    s.deadline != std.u64.MAX && std.perf.now_ns() >= s.deadline
+}
+
+/// The largest primal infeasibility of a basic variable.
+pub fn Simplex.primal_infeasibility(s: Simplex) -> f64 {
+    let worst: f64 = 0.0
+    for v in s.head {
+        let j = v.to_u64()
+        worst = std.f64.max(worst, std.f64.max(s.lower[j] - s.x[j], s.x[j] - s.upper[j]))
+    }
+    worst
+}
+
+/// The largest reduced cost with the wrong sign for where its variable sits.
+pub fn Simplex.dual_infeasibility(s: Simplex) -> f64 {
+    let worst: f64 = 0.0
+    for j in 0..s.n + s.m {
+        let d = s.d[j]
+        let bad: f64 = 0.0
+        if s.state[j] == AT_LOWER { bad = -d } else if s.state[j] == AT_UPPER { bad = d } else if s.state[j] == FREE { bad = d.abs() }
+        worst = std.f64.max(worst, bad)
+    }
+    worst
+}
+
+// ---------------------------------------------------------------------------
+// Solving
+// ---------------------------------------------------------------------------
+
+/// Solves from the current basis. Changing bounds or costs between solves keeps the basis and its
+/// factors, so a small change takes few iterations.
+pub fn Simplex.solve(mut s: Simplex) -> Status {
+    for j in 0..s.n + s.m {
+        if s.lower[j] > s.upper[j] + s.primal_tol { return .Infeasible }
+        s.cost[j] = s.true_cost[j]
+    }
+    s.shifted = false
+    s.perturbed = false
+    let perturb = s.perturb
+    for round in 0..12u64 {
+        // The dual simplex reaches primal feasibility, on perturbed costs if need be.
+        let status = s.dual_simplex(perturb && round < 4)
+        if status != .Optimal { return status }
+        // Back to the true costs; the primal simplex mends what that breaks.
+        if s.shifted {
+            for j in 0..s.n + s.m { s.cost[j] = s.true_cost[j] }
+            s.shifted = false
+            s.compute_dual()
+        }
+        if s.dual_infeasibility() <= s.dual_tol { return .Optimal }
+        let status = s.primal_simplex(round > 0)
+        if status != .Optimal { return status }
+        if s.primal_infeasibility() <= s.primal_tol { return .Optimal }
+        perturb = false
+    }
+    .Trouble
+}

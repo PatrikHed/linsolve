@@ -1,0 +1,236 @@
+/// Choosing the branching variable: pseudocosts, made reliable by strong branching.
+namespace linsolve.mip
+
+
+/// A branching variable with its LP value and the bounds probing gave its children. `col` is
+/// `NONE` when probing tightened the domain instead.
+@derive(Copy) pub struct Choice {
+    pub col: u32
+    pub value: f64
+    pub down: f64
+    pub up: f64
+}
+
+/// What branching a column in one direction has done, summed over the times it was tried.
+@derive(Copy) pub struct History {
+    /// Objective gain per unit moved, and its number of samples.
+    pub gain: f64 = 0.0
+    pub samples: f64 = 0.0
+    pub tries: f64 = 0.0
+    /// Bounds that propagation tightened.
+    pub inferred: f64 = 0.0
+    /// Children that were closed at once.
+    pub closed: f64 = 0.0
+}
+
+/// The average gain per unit, or `other` before the first sample.
+@inline pub fn History.per_unit(h: History, other: f64) -> f64 { if h.samples > 0.0 { h.gain / h.samples } else { other } }
+
+/// Adds what `now` has gained since `before`.
+pub fn History.learn(mut h: History, now: History, before: History) {
+    h.gain += now.gain - before.gain
+    h.samples += now.samples - before.samples
+    h.tries += now.tries - before.tries
+    h.inferred += now.inferred - before.inferred
+    h.closed += now.closed - before.closed
+}
+
+/// Updates pseudocosts from the bound change that made node `a`.
+priv fn learn_from_node(mut s: Solver, a: u64, z: f64) {
+    let col = s.nodes[a].col
+    let gap = s.nodes[a].gap
+    if col == linsolve.lp.NONE || gap < 1e-6 { return }
+    let gain = std.f64.max(z - s.nodes[a].from, 0.0)
+    s.steps += 1.0
+    if gain > 1e-6 * std.f64.max(z.abs(), 1.0) { s.telling_steps += 1.0 }
+    note_gain(mut s, col.to_u64(), !s.nodes[a].is_upper, gain / gap)
+}
+
+/// Notes how much propagation the bound change of node `a` caused, and whether it closed the node.
+priv fn learn_effect(mut s: Solver, a: u64, inferred: u64, closed: bool) {
+    let col = s.nodes[a].col
+    if col == linsolve.lp.NONE { return }
+    note_effect(mut s, col.to_u64(), !s.nodes[a].is_upper, inferred, closed)
+}
+
+priv fn note_effect(mut s: Solver, j: u64, up: bool, inferred: u64, closed: bool) {
+    let h = if up { s.up[j] } else { s.down[j] }
+    h.tries += 1.0
+    h.inferred += inferred.to_f64()
+    if closed { h.closed += 1.0 }
+    if up { s.up[j] = h } else { s.down[j] = h }
+}
+
+priv fn note_gain(mut s: Solver, j: u64, up: bool, per_unit: f64) {
+    let h = if up { s.up[j] } else { s.down[j] }
+    h.gain += per_unit
+    h.samples += 1.0
+    if up { s.up[j] = h } else { s.down[j] = h }
+}
+
+priv fn score_of(down: f64, up: f64) -> f64 { std.f64.max(down, 1e-6) * std.f64.max(up, 1e-6) }
+
+/// Averages over all columns, against which single ones are measured.
+@derive(Copy) priv struct Averages {
+    pub down: f64
+    pub up: f64
+    pub score: f64
+    pub closed: f64
+    pub inferred: f64
+}
+
+priv fn averages(s: Solver) -> Averages {
+    let down: f64 = 0.0
+    let up: f64 = 0.0
+    let down_n: f64 = 0.0
+    let up_n: f64 = 0.0
+    let closed: f64 = 0.0
+    let inferred: f64 = 0.0
+    let tries: f64 = 0.0
+    for j in 0..s.p.col_count() {
+        let d = s.down[j]
+        let u = s.up[j]
+        if d.samples > 0.0 {
+            down += d.gain / d.samples
+            down_n += 1.0
+        }
+        if u.samples > 0.0 {
+            up += u.gain / u.samples
+            up_n += 1.0
+        }
+        closed += d.closed + u.closed
+        inferred += d.inferred + u.inferred
+        tries += d.tries + u.tries
+    }
+    let a = Averages { down: if down_n > 0.0 { down / down_n } else { 1.0 }, up: if up_n > 0.0 { up / up_n } else { 1.0 }, score: 0.0, closed: 0.0, inferred: 0.0 }
+    a.score = std.f64.max(a.down * a.up * 0.25, 1e-12)
+    if tries > 0.0 {
+        a.closed = closed / tries
+        a.inferred = inferred / tries
+    }
+    a
+}
+
+/// Squeezes a ratio into 0 to 1.
+@inline priv fn squeeze(x: f64) -> f64 { x / (1.0 + x) }
+
+/// Merit of column `j` from the objective gains `down` and `up`; closed children and propagation
+/// break near-ties.
+priv fn merit(s: Solver, avg: Averages, j: u64, down: f64, up: f64) -> f64 {
+    let d = s.down[j]
+    let u = s.up[j]
+    let total = squeeze(score_of(down, up) / avg.score)
+    let closed = (d.closed + 0.1) / (d.tries + 1.0) * (u.closed + 0.1) / (u.tries + 1.0)
+    total += 1e-2 * squeeze(closed / (avg.closed * avg.closed + 1e-4))
+    let inferred = (d.inferred + 0.1) / (d.tries + 1.0) * (u.inferred + 0.1) / (u.tries + 1.0)
+    total + 1e-3 * squeeze(inferred / (avg.inferred * avg.inferred + 1e-4)) + 1e-6 * (s.down_locks[j] + s.up_locks[j]).to_f64()
+}
+
+/// Picks a fractional column to branch on at an LP with objective `z`.
+pub fn choose_branch(mut s: Solver, z: f64) -> Choice {
+    // Samples a pseudocost needs before it is trusted, and probes without progress before the search
+    // for a better column ends. Heuristics want to get deep rather than to prove much.
+    let reliable: f64 = if s.o.depth == 0 { 6.0 } else { 1.0 }
+    let patience: u64 = if s.o.depth > 0 { 3 } else if s.is_flat() { 1 } else { 8 }
+    let avg = averages(s)
+    let list: Vec<(f64, u32)> = []
+    for c in s.fracs {
+        let j = c.to_u64()
+        let v = s.lp.value(j)
+        let f = v - v.floor()
+        list.push((merit(s, avg, j, s.down[j].per_unit(avg.down) * f, s.up[j].per_unit(avg.up) * (1.0 - f)), c))
+    }
+    list.sort_by { (a: (f64, u32), b: (f64, u32)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+
+    let best = Choice { col: linsolve.lp.NONE, value: 0.0, down: -INF, up: -INF }
+    let best_score: f64 = -1.0
+    let without_gain: u64 = 0
+    let probed = false
+    let shot: Option<linsolve.lp.Snapshot> = .None
+    let values: Vec<f64> = [s.lp.value(e.1.to_u64()) for e in list]
+    // Strong branching may use a quarter of all iterations, and some more at the start.
+    let budget = s.total_iterations / 4 + 5000 / s.team
+    let limit = std.num.max(std.num.min(10 + 2 * s.node_iterations / (s.node_count + 1), 200), 30)
+    for k in 0..list.len() {
+        let (guess, c) = list[k]
+        let j = c.to_u64()
+        let v = values[k]
+        let trusted = std.f64.min(s.down[j].samples, s.up[j].samples) >= reliable
+        // Guesses for untried columns are averages, too good to compare with what probing measured.
+        if without_gain >= patience && !trusted { continue }
+        if trusted || s.branch_iterations > budget {
+            if guess > best_score {
+                best_score = guess
+                best = Choice { col: c, value: v, down: -INF, up: -INF }
+            }
+            continue
+        }
+        if shot is .None { shot = .Some(s.lp.snapshot()) }
+        probed = true
+        let (dn_bound, dn_dead, dn_inferred) = probe(mut s, c, true, v.floor(), limit)
+        if shot is .Some(back) { s.lp.restore(back) }
+        if s.out_of_time() { return best }
+        let (up_bound, up_dead, up_inferred) = probe(mut s, c, false, v.ceil(), limit)
+        if shot is .Some(back) { s.lp.restore(back) }
+        if s.out_of_time() { return best }
+        s.probes += 1.0
+        if dn_dead || up_dead || std.f64.max(dn_bound, up_bound) > z + 1e-6 * std.f64.max(z.abs(), 1.0) { s.telling_probes += 1.0 }
+        note_effect(mut s, j, false, dn_inferred, dn_dead)
+        note_effect(mut s, j, true, up_inferred, up_dead)
+        if dn_dead || up_dead {
+            // One side is closed, so the other bound holds here.
+            if dn_dead { s.dom.tighten(s.p, c, false, v.ceil()) }
+            if up_dead { s.dom.tighten(s.p, c, true, v.floor()) }
+            if dn_dead && up_dead { s.dom.failed = true }
+            return Choice { col: linsolve.lp.NONE, value: 0.0, down: -INF, up: -INF }
+        }
+        let dn_gain = std.f64.max(dn_bound - z, 0.0)
+        let up_gain = std.f64.max(up_bound - z, 0.0)
+        note_gain(mut s, j, false, dn_gain / (v - v.floor()))
+        note_gain(mut s, j, true, up_gain / (v.ceil() - v))
+        let score = merit(s, avg, j, dn_gain, up_gain)
+        if score > best_score {
+            best_score = score
+            best = Choice { col: c, value: v, down: dn_bound, up: up_bound }
+            without_gain = 0
+        } else { without_gain += 1 }
+    }
+    if probed { s.sync() }
+    best
+}
+
+/// Whether probing hardly ever moves the bound or closes a side.
+pub fn Solver.is_flat(s: Solver) -> bool { s.telling_probes < 0.1 * s.probes - 1.0 }
+
+/// Solves one child for a few iterations. Returns its bound, whether it is closed, and
+/// how many bounds propagation tightened.
+priv fn probe(mut s: Solver, c: u32, is_upper: bool, value: f64, limit: u64) -> (f64, bool, u64) {
+    let mark = s.dom.trail.len()
+    s.dom.tighten(s.p, c, is_upper, value)
+    let dead = !s.settle()
+    let inferred = s.dom.trail.len() - mark
+    let bound: f64 = -INF
+    if !dead {
+        let before = s.lp.iterations
+        let status = s.solve_lp(limit)
+        s.branch_iterations += s.lp.iterations - before
+        if status == .Infeasible || status == .Cutoff {
+            dead = true
+            learn_from_closed(mut s, status)
+        } else if status == .Optimal {
+            bound = s.lp_objective()
+            let whole = for j in 0..s.p.col_count() {
+                if s.p.integer[j] && (s.lp.value(j) - s.lp.value(j).round()).abs() > INT_TOL { break false }
+            } else { true }
+            if whole {
+                let point = s.lp_point()
+                s.offer(move point)
+            }
+            if bound >= s.cutoff() { dead = true }
+        } else if status == .IterationLimit {
+            bound = s.lp.safe_bound() + s.p.offset
+        }
+    }
+    s.dom.undo_to(s.p, mark)
+    (bound, dead, inferred)
+}

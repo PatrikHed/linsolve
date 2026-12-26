@@ -1,0 +1,201 @@
+/// Reading and writing MPS files, the format most solvers and modelling tools share.
+namespace linsolve
+
+/// A file that could not be read, with the line that is wrong.
+@derive(Show) pub struct ParseError {
+    pub line: u64
+    pub reason: str
+}
+
+@derive(Copy) priv enum Section { None, Rows, Columns, Rhs, Ranges, Bounds, Sense, Done }
+
+priv fn same(word: [u8], text: str) -> bool {
+    let b: [u8] = text
+    word == b
+}
+
+/// Cuts a line into its fields, reusing `out`: pairs of start and end.
+priv fn fields(b: [u8], mut out: Vec<u64>) {
+    out.clear()
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && b[i] <= ' ' { i += 1 }
+        if i == b.len() { return }
+        out.push(i)
+        while i < b.len() && b[i] > ' ' { i += 1 }
+        out.push(i)
+    }
+}
+
+/// Reads a model in free or fixed MPS format. Names must not contain spaces.
+pub fn read_mps(text: [u8]) -> Model fails { ParseError } {
+    let m = Model.new("")
+    let section = Section.None
+    let row_of: Map<str, u32> = Map.new()
+    let col_of: Map<str, u32> = Map.new()
+    let objective: Option<str> = .None
+    let row_kind: Vec<u8> = []
+    let cols = lp.Sparse.new()
+    let defaults: Vec<bool> = []
+    let marked = false
+    let f: Vec<u64> = []
+    let line_no: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        let line = text[at..end]
+        at = end + 1
+        line_no += 1
+        if line.len() == 0 || line[0] == '*' { continue }
+        fields(line, mut f)
+        let count = f.len() / 2
+        if count == 0 { continue }
+        if line[0] > ' ' {
+            let word = line[f[0]..f[1]]
+            if same(word, "NAME") {
+                if count > 1 { m.name = word_of(line, f, 1, line_no)? }
+            } else if same(word, "ROWS") { section = .Rows } else if same(word, "COLUMNS") { section = .Columns } else if same(word, "RHS") { section = .Rhs } else if same(word, "RANGES") { section = .Ranges } else if same(word, "BOUNDS") { section = .Bounds } else if same(word, "OBJSENSE") {
+                section = .Sense
+                if count > 1 { m.sense = sense_of(line[f[2]..f[3]]) }
+            } else if same(word, "ENDATA") {
+                section = .Done
+                break
+            } else {
+                fail ParseError { line: line_no, reason: "section ${word_of(line, f, 0, line_no)?} is not supported" }
+            }
+            if section is .Columns { m.row_lower = [row_lower_of(k) for k in row_kind] }
+            if section is .Columns { m.row_upper = [row_upper_of(k) for k in row_kind] }
+            continue
+        }
+        match section {
+            .Sense => m.sense = sense_of(line[f[0]..f[1]]),
+            .Rows => {
+                if count < 2 { fail ParseError { line: line_no, reason: "a row needs a type and a name" } }
+                let kind = line[f[0]] & 0xDF
+                let name = word_of(line, f, 1, line_no)?
+                if kind == 'N' {
+                    // The first free row is the objective; others are ignored.
+                    if objective is .None {
+                        row_of.insert(name.clone(), lp.NONE)
+                        objective = .Some(move name)
+                    } else { row_of.insert(move name, lp.NONE - 1) }
+                } else {
+                    if kind != 'L' && kind != 'G' && kind != 'E' { fail ParseError { line: line_no, reason: "unknown row type" } }
+                    row_of.insert(name.clone(), row_kind.len().to_u32())
+                    m.row_names.push(move name)
+                    row_kind.push(kind)
+                }
+            }
+            .Columns => {
+                if count >= 3 && same(line[f[2]..f[3]], "'MARKER'") {
+                    marked = same(line[f[4]..f[5]], "'INTORG'")
+                    continue
+                }
+                let name = word_of(line, f, 0, line_no)?
+                if m.var_names.len() == 0 || m.var_names[m.var_names.len() - 1] != name {
+                    if m.var_names.len() > 0 { cols.finish_vector() }
+                    col_of.insert(name.clone(), m.var_names.len().to_u32())
+                    m.var(name, kind: if marked { .Binary } else { .Continuous })
+                    defaults.push(true)
+                }
+                let k: u64 = 1
+                while k + 1 < count {
+                    let v = number_of(line, f, k + 1, line_no)?
+                    let i = index_of(row_of, line, f, k, line_no)?
+                    if i == lp.NONE { m.cost[m.cost.len() - 1] += v } else if i < lp.NONE - 1 && v != 0.0 { cols.push(i, v) }
+                    k += 2
+                }
+            }
+            .Rhs | .Ranges => {
+                // The set's name may be missing, which leaves an even number of fields.
+                let k = count % 2
+                while k + 1 < count {
+                    let v = number_of(line, f, k + 1, line_no)?
+                    let i = index_of(row_of, line, f, k, line_no)?
+                    k += 2
+                    if i == lp.NONE {
+                        if section is .Rhs { m.offset = -v }
+                        continue
+                    }
+                    if i == lp.NONE - 1 { continue }
+                    let iu = i.to_u64()
+                    let kind = row_kind[iu]
+                    if section is .Rhs {
+                        if kind != 'L' { m.row_lower[iu] = v }
+                        if kind != 'G' { m.row_upper[iu] = v }
+                    } else if kind == 'L' { m.row_lower[iu] = m.row_upper[iu] - v.abs() } else if kind == 'G' { m.row_upper[iu] = m.row_lower[iu] + v.abs() } else if v < 0.0 { m.row_lower[iu] += v } else { m.row_upper[iu] += v }
+                }
+            }
+            .Bounds => {
+                let kind = line[f[0]..f[1]]
+                let bare = same(kind, "FR") || same(kind, "MI") || same(kind, "PL") || same(kind, "BV")
+                // `UP set column value`; the set's name may be missing.
+                let k: u64 = if count >= (if bare { 3 } else { 4 }) { 2 } else { 1 }
+                if count <= k { fail ParseError { line: line_no, reason: "incomplete bound" } }
+                let j = index_of(col_of, line, f, k, line_no)?.to_u64()
+                let v = if bare { 0.0 } else { number_of(line, f, k + 1, line_no)? }
+                if defaults[j] {
+                    defaults[j] = false
+                    m.upper[j] = INF
+                }
+                if same(kind, "UP") || same(kind, "UI") {
+                    m.upper[j] = v
+                    if v < 0.0 && m.lower[j] == 0.0 { m.lower[j] = -INF }
+                    if same(kind, "UI") { m.integer[j] = true }
+                } else if same(kind, "LO") || same(kind, "LI") {
+                    m.lower[j] = v
+                    if same(kind, "LI") { m.integer[j] = true }
+                } else if same(kind, "FX") {
+                    m.lower[j] = v
+                    m.upper[j] = v
+                } else if same(kind, "FR") {
+                    m.lower[j] = -INF
+                    m.upper[j] = INF
+                } else if same(kind, "MI") { m.lower[j] = -INF } else if same(kind, "PL") { m.upper[j] = INF } else if same(kind, "BV") {
+                    m.integer[j] = true
+                    m.lower[j] = 0.0
+                    m.upper[j] = 1.0
+                } else { fail ParseError { line: line_no, reason: "bound type ${word_of(line, f, 0, line_no)?} is not supported" } }
+            }
+            _ => fail ParseError { line: line_no, reason: "data outside a section" },
+        }
+    }
+    if !(section is .Done) { fail ParseError { line: line_no, reason: "ENDATA is missing" } }
+    if m.var_names.len() > 0 { cols.finish_vector() }
+    // Large bounds stand for none.
+    for j in 0..m.lower.len() {
+        if m.lower[j] <= -1e20 { m.lower[j] = -INF }
+        if m.upper[j] >= 1e20 { m.upper[j] = INF }
+    }
+    for i in 0..m.row_lower.len() {
+        if m.row_lower[i] <= -1e20 { m.row_lower[i] = -INF }
+        if m.row_upper[i] >= 1e20 { m.row_upper[i] = INF }
+    }
+    m.rows = cols.transpose(m.row_lower.len())
+    m
+}
+
+priv fn row_lower_of(kind: u8) -> f64 { if kind == 'L' { -INF } else { 0.0 } }
+priv fn row_upper_of(kind: u8) -> f64 { if kind == 'G' { INF } else { 0.0 } }
+
+priv fn sense_of(word: [u8]) -> Sense {
+    if word.len() >= 3 && (word[0] & 0xDF) == 'M' && (word[1] & 0xDF) == 'A' { .Maximize } else { .Minimize }
+}
+
+priv fn word_of(line: [u8], f: Vec<u64>, k: u64, line_no: u64) -> str fails { ParseError } {
+    std.text.from_utf8_slice(line[f[2 * k]..f[2 * k + 1]]) catch { std.Malformed { .. } => fail ParseError { line: line_no, reason: "not valid UTF-8" } }
+}
+
+priv fn number_of(line: [u8], f: Vec<u64>, k: u64, line_no: u64) -> f64 fails { ParseError } {
+    let from = f[2 * k]
+    if line[from] == '+' { from += 1 }
+    std.num.parse_f64_bytes(line[from..f[2 * k + 1]]) catch { std.Malformed { .. } => fail ParseError { line: line_no, reason: "expected a number" } }
+}
+
+priv fn index_of(names: Map<str, u32>, line: [u8], f: Vec<u64>, k: u64, line_no: u64) -> u32 fails { ParseError } {
+    let .Some(i) = names.lookup_bytes(line[f[2 * k]..f[2 * k + 1]]) else {
+        fail ParseError { line: line_no, reason: "unknown name ${word_of(line, f, k, line_no)?}" }
+    }
+    i
+}

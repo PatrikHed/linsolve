@@ -2,4 +2,114 @@
 
 # LinSolve
 
-Created in [T3 Code](https://t3.codes).
+Linear and mixed-integer optimisation in [Blood](https://github.com/anomalyco/blood). You describe the model and solve it with the same library. It uses no other packages, no C code and no external solver.
+
+```blood
+let m = linsolve.Model.new("bakery")
+let bread = m.var("bread", upper: 40.0)
+let cake = m.integer("cake")
+m.constrain("oven", bread.plus(cake.times(3.0)).le(60.0))
+m.maximize(bread.times(2.0).plus(cake.times(7.0)))
+
+let s = m.solve()
+s.objective      // 140
+s.whole(cake)    // 20
+```
+
+## Getting started
+
+You need Blood 0.0.23. The workspace pins that version, and Blood downloads it if you have another one.
+
+```sh
+blood run examples.diet.main                   # a linear model with shadow prices
+blood run examples.production.main             # solve, change the model, solve again
+blood run --release examples.facility.main     # an integer model on every core
+blood test --engine native
+```
+
+The examples are in [apps/examples](apps/examples). To use the library in another package of this workspace, add `Dep { name: "linsolve" }` to its `deps`. From another repository, name the source too:
+
+```blood
+Dep { name: "linsolve", source: .Git { url: "https://github.com/PatrikHed/linsolve.git", branch: "main", path: "pkg/linsolve" } }
+```
+
+Build with `--release` when speed matters.
+
+## Coming from sasoptpy
+
+| sasoptpy | LinSolve |
+| --- | --- |
+| `m = so.Model(name='diet')` | `let m = linsolve.Model.new("diet")` |
+| `m.add_variable(name='x', lb=0, ub=5)` | `m.var("x", upper: 5.0)` |
+| `m.add_variable(vartype=so.BIN, name='y')` | `m.binary("y")` |
+| `m.add_variables(foods, name='buy')` | `m.vars_by("buy", foods)`, then `buy.at("oats")` |
+| `m.add_variables(range(n), range(k), name='x')` | `m.vars2("x", n, k)`, then `x[i][j]` |
+| `2 * x + 3 * y` | `x.times(2.0).plus(y.times(3.0))` |
+| `so.expr_sum(c[i] * x[i] for i in I)` | `linsolve.sum([x[i].times(c[i]) for i in I])` or `linsolve.dot(c, x)` |
+| `m.add_constraint(e <= 10, name='cap')` | `m.constrain("cap", e.le(10.0))` |
+| `x <= 100 * y` | `x.le_expr(y.times(100.0))` |
+| `m.add_constraints((... for i in I), name='c')` | `m.constrain_all("c", [... for i in I])` |
+| `m.set_objective(e, sense=so.MIN, name='cost')` | `m.minimize(e)` |
+| `m.export_mps()` and a call to HiGHS | `m.solve()` |
+| `x.get_value()` | `s.value(x)` |
+| `c.get_dual()` | `s.dual(c)` |
+
+Blood has no operator overloading, which is why expressions are written with methods.
+
+## Solving
+
+```blood
+let s = m.solve(time_limit: 60.0, gap: 0.01)
+```
+
+`s.status` is `Optimal`, `Infeasible`, `Unbounded`, `TimeLimit`, `NodeLimit` or `Unproved`. After a limit, `s.has_solution()` says whether something was found and `s.gap()` how far it can be from the best. The default gap is 0.01%, like HiGHS.
+
+Reading a solution: `value`, `whole`, `is_on`, `eval` (any expression), `row_value`, and `table(m)` for a printout of everything that is not zero. Models without integer variables also have `dual` and `reduced_cost`.
+
+Changing a model and solving again: `set_bounds`, `fix`, `set_row_bounds`, `drop_row`, or a new objective. `m.start_from(s)` starts the next integer solve from an earlier solution.
+
+On several cores:
+
+```blood
+let s = provide { std.tasks.PoolTasks } { m.solve_parallel(time_limit: 60.0) }
+```
+
+This takes the same course every time on the same number of threads, unless the time limit ends it. It only helps integer models.
+
+`linsolve.read_mps(bytes)` reads MPS files, `m.to_mps()` writes them, and `m.to_lp()` gives a readable listing.
+
+## Command line
+
+```sh
+blood build linsolve_cli.main -o linsolve
+./linsolve model.mps --time 60 --gap 0.01
+```
+
+`./linsolve --help` lists the options.
+
+## What it does inside
+
+- **Linear models:** a bounded dual simplex with steepest-edge pricing and bound flipping, a primal simplex to clean up, and a sparse LU factorisation with Forrest–Tomlin updates.
+- **Integer models:** presolve, rounding, zero-half and cover cuts, branch and bound with reliability branching, cuts learnt from closed nodes, dives, neighbourhood searches and restarts.
+
+## How fast it is
+
+Measured on an Apple M4 against HiGHS 1.16.1, with a limit of 10 seconds per model and a gap of 0.01%. Times are geometric means, and a model that hit the limit counts as 10 seconds.
+
+| Models | | Solved | Time |
+| --- | --- | --- | --- |
+| 24 typical models: facility location, lot sizing, rosters, scheduling, routing, squad selection | HiGHS, 1 thread | 20 | 0.64 s |
+| | LinSolve, 1 thread | 20 | 0.52 s |
+| | LinSolve, 10 threads | 21 | 0.40 s |
+| 55 models from MIPLIB and the HiGHS test set | HiGHS, 1 thread | 32 | 1.35 s |
+| | LinSolve, 1 thread | 26 | 1.41 s |
+
+LinSolve was tuned on these same models, so expect somewhat less on others. HiGHS is the stronger solver on hard models: it solved `10teams` in half a second, for example, where LinSolve had not found the best solution after ten. On linear models the two take about the same time in total.
+
+The answers were compared with those of HiGHS on more than 12,000 small random models, and none of them differ in this version.
+
+## Limits
+
+- Linear constraints and objectives only, with continuous, integer and binary variables. There are no quadratic terms, semi-continuous variables or special ordered sets.
+- There is no interior-point method, so very large linear models will be slow.
+- Blood is pre-alpha. A new compiler version may need changes here.

@@ -1,0 +1,33 @@
+/// When to make what over a year: starting a machine costs money, and so does stock. Solved twice,
+/// the second time from the first answer after one demand changes.
+///
+/// Run it with `blood run examples.production.main`.
+namespace examples.production
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let demand: Vec<f64> = [40.0, 60.0, 75.0, 30.0, 90.0, 120.0, 110.0, 50.0, 45.0, 80.0, 95.0, 130.0]
+    let months = demand.len()
+    let most = 150.0
+
+    let m = linsolve.Model.new("production")
+    let make = m.vars("make", months, upper: most)
+    let stock = m.vars("stock", months)
+    let run = m.vars("run", months, kind: .Binary)
+    let balance: Vec<linsolve.Row> = []
+    for t in 0..months {
+        let have = if t == 0 { linsolve.expr(make[t]) } else { stock[t - 1].plus(make[t]) }
+        balance.push(m.constrain("balance[$t]", have.minus(stock[t]).equals(demand[t])))
+        m.constrain("machine[$t]", make[t].le_expr(run[t].times(most)))
+    }
+    m.minimize(linsolve.sum(run).times(400.0).plus(linsolve.sum(stock).times(3.0)).plus(linsolve.sum(make).times(2.0)))
+
+    let first = m.solve()
+    // A big order arrives for June.
+    m.set_row_bounds(balance[5], 150.0, 150.0)
+    m.start_from(first)
+    let second = m.solve()
+
+    let out = "as planned: ${std.text.fmt_f64_fixed(first.objective, 0)}, with the extra order: ${std.text.fmt_f64_fixed(second.objective, 0)}\n"
+    for t in 0..months { out.push("month ${t + 1}: make ${std.text.fmt_f64_fixed(first.value(make[t]), 0)}, then ${std.text.fmt_f64_fixed(second.value(make[t]), 0)}\n") }
+    std.sys.Stdio.write_out(out)?
+}

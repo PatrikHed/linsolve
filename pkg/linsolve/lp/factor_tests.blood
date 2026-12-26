@@ -1,0 +1,125 @@
+namespace linsolve.lp
+
+/// Deterministic test noise: xorshift64*.
+@derive(Copy) priv struct Noise { pub s: u64 }
+@overflow(wrap) priv fn Noise.next(mut r: Noise) -> u64 {
+    r.s = r.s ^ (r.s >> 12)
+    r.s = r.s ^ (r.s << 25)
+    r.s = r.s ^ (r.s >> 27)
+    (r.s * 2685821657736338717) >> 8
+}
+priv fn Noise.below(mut r: Noise, n: u64) -> u64 { r.next() % n }
+priv fn Noise.unit(mut r: Noise) -> f64 { (r.next() % 2_000_001).to_f64() / 1_000_000.0 - 1.0 }
+
+/// A random `m x n` matrix with a few entries per column.
+priv fn random_matrix(mut r: Noise, m: u64, n: u64, per: u64) -> Sparse {
+    let a = Sparse.new()
+    for _ in 0..n {
+        let used: Vec<u32> = []
+        for _ in 0..1 + r.below(per) {
+            let i = r.below(m).to_u32()
+            if !used.contains(i) {
+                used.push(i)
+                a.push(i, r.unit() * 4.0 + 0.5)
+            }
+        }
+        a.finish_vector()
+    }
+    a
+}
+
+/// Largest entry of `B x - b` for the basis `head`.
+priv fn residual(a: Sparse, head: Vec<u32>, x: [f64], b: [f64]) -> f64 {
+    let left = b.to_vec()
+    let n = a.len()
+    for s in 0..head.len() {
+        let j = head[s].to_u64()
+        if j >= n { left[j - n] -= x[s] } else {
+            for k in a.start[j]..a.start[j + 1] { left[a.index[k].to_u64()] -= a.value[k] * x[s] }
+        }
+    }
+    let worst: f64 = 0.0
+    for v in left { worst = std.f64.max(worst, v.abs()) }
+    worst
+}
+
+/// Largest entry of `B^T y - c`.
+priv fn residual_t(a: Sparse, head: Vec<u32>, y: [f64], c: [f64]) -> f64 {
+    let n = a.len()
+    let worst: f64 = 0.0
+    for s in 0..head.len() {
+        let j = head[s].to_u64()
+        let got: f64 = 0.0
+        if j >= n { got = y[j - n] } else {
+            for k in a.start[j]..a.start[j + 1] { got += a.value[k] * y[a.index[k].to_u64()] }
+        }
+        worst = std.f64.max(worst, (got - c[s]).abs())
+    }
+    worst
+}
+
+priv fn solve_both(mut f: Factor, a: Sparse, head: Vec<u32>, mut r: Noise, dense: bool) -> f64 {
+    let m = f.m
+    let expect: f64 = if dense { 1.0 } else { 0.0 }
+    let x = SVec.new(m)
+    let count = if dense { m } else { 1 }
+    for _ in 0..count {
+        let i = r.below(m).to_u32()
+        x.add(i, r.unit() + 2.0)
+    }
+    let b = x.val.clone()
+    f.ftran(mut x, expect, false)
+    let worst = residual(a, head, x.val, b)
+    let y = SVec.new(m)
+    for _ in 0..count {
+        let i = r.below(m).to_u32()
+        y.add(i, r.unit() + 2.0)
+    }
+    let c = y.val.clone()
+    f.btran(mut y, expect, false)
+    std.f64.max(worst, residual_t(a, head, y.val, c))
+}
+
+test "factor solves random bases, before and after updates" (seed: u64) {
+    let r = Noise { s: seed * 7919 + 12345 }
+    for round in 0..6u64 {
+        let m = 5 + r.below(60)
+        let n = m * 2
+        let a = random_matrix(mut r, m, n, 5)
+        let head: Vec<u32> = []
+        let basic: Vec<bool> = Vec.filled(n + m, false)
+        while head.len() < m {
+            let j = r.below(n + m)
+            if !basic[j] {
+                basic[j] = true
+                head.push(j.to_u32())
+            }
+        }
+        let f = Factor.new(m)
+        f.build(a, mut head)
+        for v in f.dropped { basic[v.to_u64()] = false }
+        for v in head { basic[v.to_u64()] = true }
+        assert solve_both(mut f, a, head, mut r, true) < 1e-5
+        assert solve_both(mut f, a, head, mut r, false) < 1e-5
+
+        for _ in 0..30u64 {
+            let q = r.below(n)
+            if basic[q] { continue }
+            let x = SVec.new(m)
+            for k in a.start[q]..a.start[q + 1] { x.add(a.index[k], a.value[k]) }
+            f.ftran(mut x, if r.below(2) == 0 { 0.0 } else { 1.0 }, true)
+            let p: u64 = 0
+            for i in 0..m { if x.val[i].abs() > x.val[p].abs() { p = i } }
+            if x.val[p].abs() < 0.01 { continue }
+            let y = SVec.new(m)
+            y.add(p.to_u32(), 1.0)
+            f.btran(mut y, if r.below(2) == 0 { 0.0 } else { 1.0 }, true)
+            assert f.update(p.to_u32(), x.val[p]) < 1e-6
+            basic[head[p].to_u64()] = false
+            basic[q] = true
+            head[p] = q.to_u32()
+            assert solve_both(mut f, a, head, mut r, true) < 1e-4
+            assert solve_both(mut f, a, head, mut r, false) < 1e-4
+        }
+    }
+}

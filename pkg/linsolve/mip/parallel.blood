@@ -1,0 +1,222 @@
+/// Searching one tree with several workers.
+///
+/// Each worker is a full copy of the solver with its own share of the open nodes. All of them run
+/// for the same number of simplex iterations, then stop to trade solutions, branching statistics
+/// and nodes. The work between stops does not depend on timing, so a solve that is not cut short by
+/// the clock always takes the same course for the same number of workers.
+namespace linsolve.mip
+
+/// Like `solve`, on every thread `Tasks` offers.
+pub fn solve_parallel(p: linsolve.lp.Problem, start: [f64], o: Options) -> Outcome needs { std.tasks.Tasks } {
+    let small = presolve(p)
+    if small.p.col_count() == 0 || small.infeasible { return without_search(small, o) }
+    let s = begin(std.mem.replace(mut small.p, linsolve.lp.Problem.new()), o)
+    let stage = run_root(mut s, small.restrict(start))
+    // Many problems need no more than a glance at the tree.
+    let round = 200 + 20_000_000 / (s.p.row_count() + s.p.col_count() + s.p.cols.nonzeros() / 2 + 5000)
+    if stage is .Searching { stage = explore(mut s, 2 * round) }
+    // Here solutions come from going deep rather than wide, and a worker on its own is faster.
+    if stage is .Searching && s.lacks_guide() { stage = explore(mut s, 2 * s.total_iterations) }
+    let status = match stage {
+        .Done { status } => status,
+        .Searching => share_tree(mut s, round),
+        .Restart => {
+            let r = solve_parallel(s.narrowed(), s.best_x, s.restart_options())
+            absorb(mut s, move r)
+        }
+    }
+    let r = end(move s, status)
+    if r.x.len() > 0 { r.x = small.expand(r.x) }
+    r
+}
+
+/// Finishes the search of `s` with a team of workers.
+priv fn share_tree(mut s: Solver, round: u64) -> Status needs { std.tasks.Tasks } {
+    // More workers than threads, so that fast cores can take on more of them than slow ones.
+    let threads = std.tasks.Tasks.width()
+    if threads <= 1 {
+        s.team = 2
+        let stage = explore(mut s, std.u64.MAX)
+        return if stage is .Done { status } { status } else { .NodeLimit }
+    }
+    let count = threads * 2
+    let nodes_before = s.node_count
+    let iterations_before = s.total_iterations
+    s.team = count
+    let team: Vec<Solver> = Vec.with_capacity(count)
+    for k in 0..count {
+        let w = s.clone()
+        w.heuristic_turn += k
+        w.node_count = 0
+        w.total_iterations = 0
+        w.heuristic_iterations = 0
+        w.branch_iterations = 0
+        w.node_iterations = 0
+        w.cut_iterations = 0
+        w.o.node_limit = std.u64.MAX
+        if k > 0 {
+            w.open.clear()
+            w.resume = linsolve.lp.NONE
+        }
+        team.push(move w)
+    }
+    let down = s.down.clone()
+    let up = s.up.clone()
+    let status: Option<Status> = .None
+    while status is .None {
+        spread_nodes(mut team)
+        std.tasks.par_for_chunks_mut(mut team, 1) { _, mut one =>
+            if one[0].has_work() { let _ = explore(mut one[0], round) }
+        }
+        share_solutions(mut team)
+        share_history(mut team, mut down, mut up)
+        let nodes = nodes_before
+        let work = false
+        for w in team {
+            nodes += w.node_count
+            if w.has_work() && w.lower_bound() < w.cutoff() { work = true }
+        }
+        if !work {
+            let trouble = false
+            for w in team { if w.unproved { trouble = true } }
+            s.unproved = trouble
+            status = .Some(if trouble { .Trouble } else if team[0].best_x.len() > 0 { .Optimal } else { .Infeasible })
+        } else if s.out_of_time() { status = .Some(.TimeLimit) } else if nodes >= s.o.node_limit { status = .Some(.NodeLimit) }
+    }
+
+    // Hand everything back to `s`.
+    let low = INF
+    s.node_count = nodes_before
+    s.total_iterations = iterations_before
+    for w in team {
+        if w.has_work() { low = std.f64.min(low, w.lower_bound()) }
+        s.node_count += w.node_count
+        s.total_iterations += w.total_iterations
+    }
+    s.best = team[0].best
+    s.best_x = team[0].best_x.clone()
+    s.open.clear()
+    s.resume = linsolve.lp.NONE
+    if low < INF { s.root_bound = std.f64.max(s.root_bound, std.f64.min(low, s.proved_bound())) }
+    status ?? .Trouble
+}
+
+priv fn Solver.has_work(s: Solver) -> bool { s.resume != linsolve.lp.NONE || s.open.len() > 0 }
+
+/// Gives every worker the best solution of any.
+priv fn share_solutions(mut team: Vec<Solver>) {
+    let top: u64 = 0
+    for k in 0..team.len() { if team[k].best < team[top].best { top = k } }
+    if team[top].best_x.len() == 0 { return }
+    let z = team[top].best
+    let x = team[top].best_x.clone()
+    for k in 0..team.len() {
+        if team[k].best > z || team[k].best_x.len() == 0 {
+            team[k].best = z
+            team[k].best_x = x.clone()
+        }
+    }
+}
+
+/// Adds up what each worker learnt about branching since `down` and `up`, and tells them all.
+priv fn share_history(mut team: Vec<Solver>, mut down: Vec<History>, mut up: Vec<History>) {
+    for j in 0..down.len() {
+        let d = down[j]
+        let u = up[j]
+        for w in team {
+            down[j].learn(w.down[j], d)
+            up[j].learn(w.up[j], u)
+        }
+        for w in mut team {
+            w.down[j] = down[j]
+            w.up[j] = up[j]
+        }
+    }
+}
+
+/// Moves nodes around until the best ones are spread over the team.
+priv fn spread_nodes(mut team: Vec<Solver>) {
+    for _ in 0..2 * team.len() {
+        // The worker with the least promising best node, and the one with the best second node.
+        let poor: u64 = 0
+        let poor_bound = -INF
+        let rich = team.len()
+        let rich_bound = INF
+        for k in 0..team.len() {
+            let own = if team[k].has_work() { team[k].lower_bound() } else { INF }
+            if own > poor_bound {
+                poor = k
+                poor_bound = own
+            }
+            let spare = team[k].spare_bound()
+            if spare < rich_bound {
+                rich = k
+                rich_bound = spare
+            }
+        }
+        if rich == team.len() || rich == poor || rich_bound >= team[rich].cutoff() { return }
+        let gain = poor_bound - rich_bound
+        if gain <= 1e-9 * rich_bound.abs() { return }
+        let gift = team[rich].give()
+        team[poor].take(gift)
+    }
+}
+
+/// The bound of the best node a worker can do without.
+priv fn Solver.spare_bound(s: Solver) -> f64 {
+    if s.open.len() == 0 { return INF }
+    if s.resume != linsolve.lp.NONE { return s.nodes[s.open[0].to_u64()].bound }
+    let low = INF
+    for k in 1..std.num.min(s.open.len(), 3) { low = std.f64.min(low, s.nodes[s.open[k].to_u64()].bound) }
+    low
+}
+
+/// A node on its way to another worker, with the bound changes that lead to it.
+priv struct Gift {
+    pub path: Vec<Node>
+    pub basis: Vec<u8>
+}
+
+priv fn Solver.give(mut s: Solver) -> Gift {
+    let node = pop_open(mut s)
+    if s.resume == linsolve.lp.NONE {
+        // Keep the best, give the next.
+        let next = pop_open(mut s)
+        push_open(mut s, node)
+        node = next
+    }
+    let path: Vec<Node> = []
+    let at = node
+    while at != linsolve.lp.NONE {
+        path.push(s.nodes[at.to_u64()])
+        at = s.nodes[at.to_u64()].parent
+    }
+    path.reverse()
+    let id = s.nodes[node.to_u64()].basis
+    let basis: Vec<u8> = []
+    if id != linsolve.lp.NONE {
+        // Without cuts, since the other worker has other ones.
+        for j in 0..s.p.col_count() + s.p.row_count() { basis.push(s.bases[id.to_u64()].state[j]) }
+        s.bases[id.to_u64()].state = []
+        s.free_bases.push(id)
+        s.nodes[node.to_u64()].basis = linsolve.lp.NONE
+    }
+    Gift { path: move path, basis: move basis }
+}
+
+priv fn Solver.take(mut s: Solver, gift: Gift) {
+    let parent = linsolve.lp.NONE
+    for step in gift.path {
+        let node = step
+        node.parent = parent
+        node.basis = linsolve.lp.NONE
+        parent = s.nodes.len().to_u32()
+        s.nodes.push(node)
+    }
+    if gift.basis.len() > 0 {
+        let id = s.bases.len().to_u32()
+        s.bases.push(SavedBasis { state: gift.basis.clone(), lp: 0 })
+        s.nodes[parent.to_u64()].basis = id
+    }
+    push_open(mut s, parent)
+}

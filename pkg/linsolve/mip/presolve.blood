@@ -1,0 +1,621 @@
+/// Making a problem smaller and tighter before the search, and mapping solutions back.
+///
+/// The reductions keep at least one optimal solution. `Presolved.expand` replays them backwards to
+/// turn a solution of the small problem into one of the original.
+namespace linsolve.mip
+
+priv const TOL: f64 = 1e-9
+
+@derive(Copy) priv struct Entry { pub col: u32, pub val: f64 }
+
+/// How a removed column gets its value: `base + sum(coef * x)` over `terms[from..to]`.
+@derive(Copy) priv struct Removed {
+    pub col: u32
+    pub base: f64
+    pub from: u64
+    pub to: u64
+}
+
+pub struct Presolved {
+    pub p: linsolve.lp.Problem
+    pub infeasible: bool
+    /// The original column of each column left.
+    pub origin: Vec<u32>
+    pub col_count: u64
+    priv removed: Vec<Removed>
+    priv terms: Vec<Entry>
+}
+
+priv struct Work {
+    pub rows: Vec<Vec<Entry>>
+    /// Rows of each column; rows that no longer hold it may still be listed.
+    pub cols: Vec<Vec<u32>>
+    pub count: Vec<u64>
+    pub row_alive: Vec<bool>
+    pub col_alive: Vec<bool>
+    pub cost: Vec<f64>
+    pub lower: Vec<f64>
+    pub upper: Vec<f64>
+    pub integer: Vec<bool>
+    pub row_lower: Vec<f64>
+    pub row_upper: Vec<f64>
+    pub offset: f64
+    pub removed: Vec<Removed>
+    pub terms: Vec<Entry>
+    pub infeasible: bool
+    pub changes: u64
+    /// Rows to look at again.
+    pub dirty: Vec<bool>
+}
+
+/// Shrinks `p`.
+pub fn presolve(p: linsolve.lp.Problem) -> Presolved {
+    let n = p.col_count()
+    let m = p.row_count()
+    let by_row = p.cols.transpose(m)
+    let rows: Vec<Vec<Entry>> = Vec.with_capacity(m)
+    for i in 0..m {
+        rows.push([Entry { col: by_row.index[k], val: by_row.value[k] } for k in by_row.start[i]..by_row.start[i + 1]])
+    }
+    let cols: Vec<Vec<u32>> = Vec.with_capacity(n)
+    for j in 0..n { cols.push([p.cols.index[k] for k in p.cols.start[j]..p.cols.start[j + 1]]) }
+    let w = Work {
+        rows: move rows
+        count: [c.len() for c in cols]
+        cols: move cols
+        row_alive: Vec.filled(m, true)
+        col_alive: Vec.filled(n, true)
+        cost: p.cost.clone()
+        lower: p.lower.clone()
+        upper: p.upper.clone()
+        integer: p.integer.clone()
+        row_lower: p.row_lower.clone()
+        row_upper: p.row_upper.clone()
+        offset: p.offset
+        removed: []
+        terms: []
+        infeasible: false
+        changes: 0
+        dirty: Vec.filled(m, true)
+    }
+    for j in 0..n {
+        if w.integer[j] {
+            w.lower[j] = (w.lower[j] - INT_TOL).ceil()
+            w.upper[j] = (w.upper[j] + INT_TOL).floor()
+        }
+        if w.lower[j] > w.upper[j] + TOL { w.infeasible = true }
+    }
+    for round in 0..15u64 {
+        if w.infeasible { break }
+        w.changes = 0
+        scan_rows(mut w)
+        if w.infeasible { break }
+        scan_cols(mut w)
+        if w.infeasible { break }
+        for i in 0..m { if w.row_alive[i] && w.rows[i].len() == 2 && !w.infeasible { substitute_doubleton(mut w, i) } }
+        if round == 0 || w.changes > 0 {
+            merge_parallel_rows(mut w)
+            drop_dominated_twins(mut w)
+        }
+        if w.changes == 0 { break }
+    }
+    if !w.infeasible { find_whole(mut w) }
+    pack(move w)
+}
+
+/// A solution of the original problem from one of the small problem.
+pub fn Presolved.expand(q: Presolved, x: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(q.col_count, 0.0)
+    for k in 0..q.origin.len() { out[q.origin[k].to_u64()] = x[k] }
+    let i = q.removed.len()
+    while i > 0 {
+        i -= 1
+        let r = q.removed[i]
+        let v = r.base
+        for k in r.from..r.to { v += q.terms[k].val * out[q.terms[k].col.to_u64()] }
+        out[r.col.to_u64()] = v
+    }
+    out
+}
+
+/// The part of an original point that the small problem still has; empty when `x` is no such point.
+pub fn Presolved.restrict(q: Presolved, x: [f64]) -> Vec<f64> { if x.len() == q.col_count { [x[j.to_u64()] for j in q.origin] } else { [] } }
+
+priv fn pack(move w: Work) -> Presolved {
+    let n = w.cost.len()
+    let new_of: Vec<u32> = Vec.filled(n, linsolve.lp.NONE)
+    let origin: Vec<u32> = []
+    let p = linsolve.lp.Problem.new()
+    p.offset = w.offset
+    for j in 0..n {
+        if !w.col_alive[j] { continue }
+        new_of[j] = origin.len().to_u32()
+        origin.push(j.to_u32())
+        p.cost.push(w.cost[j])
+        p.lower.push(w.lower[j])
+        p.upper.push(w.upper[j])
+        p.integer.push(w.integer[j])
+    }
+    let by_row = linsolve.lp.Sparse.new()
+    for i in 0..w.rows.len() {
+        if !w.row_alive[i] { continue }
+        for e in w.rows[i] { by_row.push(new_of[e.col.to_u64()], e.val) }
+        by_row.finish_vector()
+        p.row_lower.push(w.row_lower[i])
+        p.row_upper.push(w.row_upper[i])
+    }
+    p.cols = by_row.transpose(origin.len())
+    let Work { removed, terms, infeasible, .. } = move w
+    Presolved { p: move p, infeasible, origin: move origin, col_count: n, removed: move removed, terms: move terms }
+}
+
+// ---------------------------------------------------------------------------
+// Basic steps
+// ---------------------------------------------------------------------------
+
+/// Takes column `j` out at value `v`.
+priv fn fix_col(mut w: Work, j: u64, v: f64) {
+    let from = w.terms.len()
+    w.removed.push(Removed { col: j.to_u32(), base: v, from, to: from })
+    w.offset += w.cost[j] * v
+    w.col_alive[j] = false
+    w.changes += 1
+    let list = std.mem.take(mut w.cols[j])
+    for i in list {
+        let iu = i.to_u64()
+        if !w.row_alive[iu] { continue }
+        for k in 0..w.rows[iu].len() {
+            if w.rows[iu][k].col.to_u64() == j {
+                let a = w.rows[iu][k].val
+                w.row_lower[iu] -= a * v
+                w.row_upper[iu] -= a * v
+                let _ = w.rows[iu].swap_remove(k) ?? Entry { col: 0, val: 0.0 }
+                w.dirty[iu] = true
+                break
+            }
+        }
+    }
+}
+
+priv fn drop_row(mut w: Work, i: u64) {
+    w.row_alive[i] = false
+    w.changes += 1
+    for e in w.rows[i] { w.count[e.col.to_u64()] -= 1 }
+    w.rows[i] = []
+}
+
+/// Tightens a bound of column `j`.
+priv fn set_bound(mut w: Work, j: u64, is_upper: bool, value: f64) {
+    let v = value
+    if w.integer[j] { v = if is_upper { (v + INT_TOL).floor() } else { (v - INT_TOL).ceil() } }
+    if is_upper {
+        if v >= w.upper[j] - TOL { return }
+        w.upper[j] = v
+    } else {
+        if v <= w.lower[j] + TOL { return }
+        w.lower[j] = v
+    }
+    if w.lower[j] > w.upper[j] {
+        if w.lower[j] > w.upper[j] + FEAS_TOL * std.f64.max(1.0, v.abs()) { w.infeasible = true } else if is_upper { w.upper[j] = w.lower[j] } else { w.lower[j] = w.upper[j] }
+    }
+    w.changes += 1
+    for i in w.cols[j] { w.dirty[i.to_u64()] = true }
+}
+
+/// The smallest and largest activity of row `i`.
+priv fn activity(w: Work, i: u64) -> (f64, f64) {
+    let lo: f64 = 0.0
+    let hi: f64 = 0.0
+    for e in w.rows[i] {
+        let l = w.lower[e.col.to_u64()]
+        let u = w.upper[e.col.to_u64()]
+        lo += if e.val > 0.0 { e.val * l } else { e.val * u }
+        hi += if e.val > 0.0 { e.val * u } else { e.val * l }
+    }
+    (lo, hi)
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+priv fn scan_rows(mut w: Work) {
+    for i in 0..w.rows.len() {
+        if !w.row_alive[i] || !w.dirty[i] { continue }
+        w.dirty[i] = false
+        scan_row(mut w, i)
+        if w.infeasible { return }
+    }
+}
+
+priv fn scan_row(mut w: Work, i: u64) {
+    let (lo, hi) = activity(w, i)
+    let rl = w.row_lower[i]
+    let ru = w.row_upper[i]
+    let tol_u = FEAS_TOL * std.f64.max(1.0, if ru < INF { ru.abs() } else { 1.0 })
+    let tol_l = FEAS_TOL * std.f64.max(1.0, if rl > -INF { rl.abs() } else { 1.0 })
+    if lo > ru + tol_u || hi < rl - tol_l || rl > ru + tol_u {
+        w.infeasible = true
+        return
+    }
+    if w.rows[i].len() == 0 {
+        drop_row(mut w, i)
+        return
+    }
+    if hi <= ru + TOL { w.row_upper[i] = INF }
+    if lo >= rl - TOL { w.row_lower[i] = -INF }
+    if w.row_upper[i] == INF && w.row_lower[i] == -INF {
+        drop_row(mut w, i)
+        return
+    }
+    if w.rows[i].len() == 1 {
+        let e = w.rows[i][0]
+        let j = e.col.to_u64()
+        let a = rl / e.val
+        let b = ru / e.val
+        let small = std.f64.min(a, b)
+        let large = std.f64.max(a, b)
+        drop_row(mut w, i)
+        if small > -INF { set_bound(mut w, j, false, small) }
+        if large < INF { set_bound(mut w, j, true, large) }
+        return
+    }
+    // Forced: only the extreme point fits.
+    let at_low = lo > -INF && lo >= ru - TOL * std.f64.max(1.0, ru.abs())
+    let at_high = hi < INF && hi <= rl + TOL * std.f64.max(1.0, rl.abs())
+    if at_low || at_high {
+        let row = w.rows[i].clone()
+        drop_row(mut w, i)
+        for e in row {
+            let j = e.col.to_u64()
+            let to_lower = (e.val > 0.0) == at_low
+            fix_col(mut w, j, if to_lower { w.lower[j] } else { w.upper[j] })
+        }
+        return
+    }
+    tighten_from_row(mut w, i, lo, hi)
+    if w.infeasible { return }
+    round_sides(mut w, i)
+    tighten_coefficients(mut w, i)
+}
+
+/// Bounds on integer columns that follow from one row.
+priv fn tighten_from_row(mut w: Work, i: u64, lo: f64, hi: f64) {
+    let rl = w.row_lower[i]
+    let ru = w.row_upper[i]
+    for k in 0..w.rows[i].len() {
+        let e = w.rows[i][k]
+        let j = e.col.to_u64()
+        if !w.integer[j] { continue }
+        let l = w.lower[j]
+        let u = w.upper[j]
+        let a = e.val
+        if ru < INF && lo > -INF {
+            if a > 0.0 { set_bound(mut w, j, true, l + (ru - lo) / a) } else { set_bound(mut w, j, false, u + (ru - lo) / a) }
+        }
+        if rl > -INF && hi < INF {
+            if a > 0.0 { set_bound(mut w, j, false, u - (hi - rl) / a) } else { set_bound(mut w, j, true, l - (hi - rl) / a) }
+        }
+        if w.infeasible { return }
+    }
+}
+
+/// Divides an all-integer row by its greatest common divisor and rounds its sides.
+priv fn round_sides(mut w: Work, i: u64) {
+    let g: u64 = 0
+    for e in w.rows[i] {
+        let v = e.val.abs()
+        if !w.integer[e.col.to_u64()] || v > 1e9 || v != v.round() { return }
+        g = gcd(g, v.to_u64())
+    }
+    if g == 0 { return }
+    let d = g.to_f64()
+    let ru = w.row_upper[i]
+    let rl = w.row_lower[i]
+    if ru < INF { w.row_upper[i] = (ru / d + INT_TOL).floor() * d }
+    if rl > -INF { w.row_lower[i] = (rl / d - INT_TOL).ceil() * d }
+    if w.row_lower[i] > w.row_upper[i] { w.infeasible = true }
+}
+
+/// Shrinks coefficients of integer columns in a one-sided row as far as the integer points allow.
+priv fn tighten_coefficients(mut w: Work, i: u64) {
+    let up = w.row_upper[i] < INF
+    if up == (w.row_lower[i] > -INF) { return }
+    let sign: f64 = if up { 1.0 } else { -1.0 }
+    let rhs = if up { w.row_upper[i] } else { -w.row_lower[i] }
+    let top: f64 = 0.0
+    for e in w.rows[i] {
+        let a = sign * e.val
+        top += if a > 0.0 { a * w.upper[e.col.to_u64()] } else { a * w.lower[e.col.to_u64()] }
+    }
+    if top == INF { return }
+    for k in 0..w.rows[i].len() {
+        let e = w.rows[i][k]
+        let j = e.col.to_u64()
+        if !w.integer[j] || w.lower[j] == w.upper[j] { continue }
+        let a = sign * e.val
+        let d = rhs - (top - a.abs())
+        if d <= 1e-7 * std.f64.max(1.0, a.abs()) || top <= rhs + TOL { continue }
+        if a.abs() - d < 1e-7 { continue }
+        let bound = if a > 0.0 { w.upper[j] } else { w.lower[j] }
+        let by = if a > 0.0 { d } else { -d }
+        w.rows[i][k].val = sign * (a - by)
+        rhs -= by * bound
+        top -= by * bound
+        w.changes += 1
+    }
+    if up { w.row_upper[i] = rhs } else { w.row_lower[i] = -rhs }
+}
+
+// ---------------------------------------------------------------------------
+// Columns
+// ---------------------------------------------------------------------------
+
+/// Makes a continuous column integer when it takes whole values by itself: once the other columns
+/// of its rows are whole, so is every limit on it.
+priv fn find_whole(mut w: Work) {
+    for j in 0..w.cost.len() {
+        if !w.col_alive[j] || w.integer[j] { continue }
+        if !is_whole_or_infinite(w.lower[j]) || !is_whole_or_infinite(w.upper[j]) { continue }
+        let good = for i in w.cols[j] {
+            let iu = i.to_u64()
+            if !w.row_alive[iu] { continue }
+            let a: f64 = 0.0
+            for e in w.rows[iu] { if e.col.to_u64() == j { a = e.val } }
+            if a == 0.0 { continue }
+            if !is_whole_or_infinite(w.row_lower[iu] / a) || !is_whole_or_infinite(w.row_upper[iu] / a) { break false }
+            let whole = for e in w.rows[iu] {
+                let k = e.col.to_u64()
+                if k != j && (!w.integer[k] || !is_whole_or_infinite(e.val / a)) { break false }
+            } else { true }
+            if !whole { break false }
+        } else { true }
+        // Without any row the column would sit at a bound anyway.
+        if good { w.integer[j] = true }
+    }
+}
+
+@inline priv fn is_whole_or_infinite(v: f64) -> bool { v.is_infinite() || (v == v.round() && v.abs() < 1e9) }
+
+priv fn scan_cols(mut w: Work) {
+    let n = w.cost.len()
+    let down: Vec<u32> = Vec.filled(n, 0)
+    let up: Vec<u32> = Vec.filled(n, 0)
+    let where: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..w.rows.len() {
+        if !w.row_alive[i] { continue }
+        for e in w.rows[i] {
+            let j = e.col.to_u64()
+            where[j] = i.to_u32()
+            if w.row_upper[i] < INF { if e.val > 0.0 { up[j] += 1 } else { down[j] += 1 } }
+            if w.row_lower[i] > -INF { if e.val > 0.0 { down[j] += 1 } else { up[j] += 1 } }
+        }
+    }
+    for j in 0..n {
+        if !w.col_alive[j] { continue }
+        let lo = w.lower[j]
+        let hi = w.upper[j]
+        let c = w.cost[j]
+        if hi - lo <= TOL {
+            fix_col(mut w, j, if w.integer[j] { lo.round() } else { lo })
+            continue
+        }
+        // Nothing objects to moving the column where its cost wants it.
+        if c >= 0.0 && down[j] == 0 && lo > -INF {
+            fix_col(mut w, j, lo)
+            continue
+        }
+        if c <= 0.0 && up[j] == 0 && hi < INF {
+            fix_col(mut w, j, hi)
+            continue
+        }
+        if w.count[j] == 1 && !w.integer[j] && w.row_alive[where[j].to_u64()] { absorb_slack(mut w, j, where[j].to_u64()) }
+    }
+}
+
+/// A continuous column that appears only in one equation is that row's slack: its bounds become the
+/// row's sides.
+priv fn absorb_slack(mut w: Work, j: u64, i: u64) {
+    let b = w.row_upper[i]
+    if w.row_lower[i] != b || w.rows[i].len() < 2 { return }
+    let a: f64 = 0.0
+    let top: f64 = 0.0
+    for e in w.rows[i] {
+        top = std.f64.max(top, e.val.abs())
+        if e.col.to_u64() == j { a = e.val }
+    }
+    if a.abs() < 1e-3 * top || a == 0.0 { return }
+    let from = w.terms.len()
+    let kept: Vec<Entry> = []
+    for e in w.rows[i] {
+        if e.col.to_u64() == j { continue }
+        w.terms.push(Entry { col: e.col, val: -e.val / a })
+        kept.push(e)
+    }
+    for e in kept { w.cost[e.col.to_u64()] -= w.cost[j] * e.val / a }
+    w.offset += w.cost[j] * b / a
+    w.removed.push(Removed { col: j.to_u32(), base: b / a, from, to: w.terms.len() })
+    w.rows[i] = move kept
+    w.col_alive[j] = false
+    let p = b - a * w.lower[j]
+    let q = b - a * w.upper[j]
+    w.row_lower[i] = std.f64.min(p, q)
+    w.row_upper[i] = std.f64.max(p, q)
+    w.dirty[i] = true
+    w.changes += 1
+}
+
+/// Uses `a x + b y = c` to remove one of its two columns everywhere.
+priv fn substitute_doubleton(mut w: Work, i: u64) {
+    let c = w.row_upper[i]
+    if w.row_lower[i] != c { return }
+    let e0 = w.rows[i][0]
+    let e1 = w.rows[i][1]
+    let x = e0
+    let y = e1
+    let xi = w.integer[e0.col.to_u64()]
+    let yi = w.integer[e1.col.to_u64()]
+    // Remove a continuous column if there is one, else the one in fewer rows.
+    if xi && !yi || (xi == yi && w.count[e1.col.to_u64()] < w.count[e0.col.to_u64()]) {
+        x = e1
+        y = e0
+    }
+    let slope = -y.val / x.val
+    let base = c / x.val
+    if w.integer[x.col.to_u64()] {
+        if (slope - slope.round()).abs() > TOL || (base - base.round()).abs() > TOL {
+            // Perhaps the other way round.
+            let t = x
+            x = y
+            y = t
+            slope = -y.val / x.val
+            base = c / x.val
+            if (slope - slope.round()).abs() > TOL || (base - base.round()).abs() > TOL { return }
+        }
+        slope = slope.round()
+        base = base.round()
+    }
+    if slope.abs() < 1e-3 || slope.abs() > 1e3 { return }
+    let xj = x.col.to_u64()
+    let yj = y.col.to_u64()
+    if w.count[xj] > 50 && w.count[yj] > 50 { return }
+    // The bounds of x become bounds of y.
+    let p = (w.lower[xj] - base) / slope
+    let q = (w.upper[xj] - base) / slope
+    set_bound(mut w, yj, false, std.f64.min(p, q))
+    set_bound(mut w, yj, true, std.f64.max(p, q))
+    if w.infeasible { return }
+    drop_row(mut w, i)
+    let from = w.terms.len()
+    w.terms.push(Entry { col: y.col, val: slope })
+    w.removed.push(Removed { col: x.col, base, from, to: from + 1 })
+    w.offset += w.cost[xj] * base
+    w.cost[yj] += w.cost[xj] * slope
+    w.col_alive[xj] = false
+    let list = std.mem.take(mut w.cols[xj])
+    for r in list {
+        let ru = r.to_u64()
+        if !w.row_alive[ru] { continue }
+        let at_x = linsolve.lp.NONE.to_u64()
+        let at_y = at_x
+        for k in 0..w.rows[ru].len() {
+            if w.rows[ru][k].col == x.col { at_x = k }
+            if w.rows[ru][k].col == y.col { at_y = k }
+        }
+        if at_x == linsolve.lp.NONE.to_u64() { continue }
+        let a = w.rows[ru][at_x].val
+        w.row_lower[ru] -= a * base
+        w.row_upper[ru] -= a * base
+        w.dirty[ru] = true
+        if at_y == linsolve.lp.NONE.to_u64() {
+            w.rows[ru][at_x] = Entry { col: y.col, val: a * slope }
+            w.cols[yj].push(r)
+            w.count[yj] += 1
+            continue
+        }
+        let v = w.rows[ru][at_y].val + a * slope
+        if v.abs() < 1e-10 * std.f64.max(1.0, a.abs()) {
+            w.count[yj] -= 1
+            w.rows[ru][at_y].val = 0.0
+        } else { w.rows[ru][at_y].val = v }
+        w.rows[ru][at_x].val = 0.0
+        w.rows[ru].retain { e => e.val != 0.0 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Twins
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) priv fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 11_400_714_819_323_198_485
+    x ^ (x >> 29)
+}
+
+/// Joins rows that are multiples of each other into one with the tighter sides.
+priv fn merge_parallel_rows(mut w: Work) {
+    let seen: Map<u64, u32> = Map.new()
+    for i in 0..w.rows.len() {
+        if !w.row_alive[i] || w.rows[i].len() == 0 { continue }
+        w.rows[i].sort_by { (a: Entry, b: Entry) -> Ordering => a.col.cmp(b.col) }
+        let lead = w.rows[i][0].val
+        let h: u64 = w.rows[i].len()
+        for e in w.rows[i] { h = mix(h, mix(e.col.to_u64(), (e.val / lead).to_f32().to_f64().to_bits())) }
+        let .Some(first) = seen.lookup(h) else {
+            seen.insert(h, i.to_u32())
+            continue
+        }
+        let k = first.to_u64()
+        if !w.row_alive[k] || w.rows[k].len() != w.rows[i].len() { continue }
+        let ratio = lead / w.rows[k][0].val
+        let same = for q in 0..w.rows[i].len() {
+            let a = w.rows[i][q]
+            let b = w.rows[k][q]
+            if a.col != b.col || (a.val - ratio * b.val).abs() > 1e-10 * a.val.abs() { break false }
+        } else { true }
+        if !same { continue }
+        let p = w.row_lower[i] / ratio
+        let q = w.row_upper[i] / ratio
+        w.row_lower[k] = std.f64.max(w.row_lower[k], std.f64.min(p, q))
+        w.row_upper[k] = std.f64.min(w.row_upper[k], std.f64.max(p, q))
+        if w.row_lower[k] > w.row_upper[k] {
+            if w.row_lower[k] > w.row_upper[k] + FEAS_TOL * std.f64.max(1.0, w.row_upper[k].abs()) {
+                w.infeasible = true
+                return
+            }
+            w.row_lower[k] = w.row_upper[k]
+        }
+        w.dirty[k] = true
+        drop_row(mut w, i)
+    }
+}
+
+/// Of integer columns with the same entries, drops the dearer one when the rows already keep the
+/// cheaper one below its upper bound.
+priv fn drop_dominated_twins(mut w: Work) {
+    let n = w.cost.len()
+    let hash: Vec<u64> = Vec.filled(n, 0)
+    let implied: Vec<f64> = Vec.filled(n, INF)
+    for i in 0..w.rows.len() {
+        if !w.row_alive[i] { continue }
+        let (lo, _) = activity(w, i)
+        for e in w.rows[i] {
+            let j = e.col.to_u64()
+            hash[j] = mix(hash[j], mix(i, e.val.to_bits()))
+            if e.val > 0.0 && w.row_upper[i] < INF && lo > -INF {
+                implied[j] = std.f64.min(implied[j], w.lower[j] + (w.row_upper[i] - lo) / e.val)
+            }
+        }
+    }
+    let seen: Map<u64, u32> = Map.new()
+    for j in 0..n {
+        if !w.col_alive[j] || !w.integer[j] || w.count[j] == 0 { continue }
+        let .Some(first) = seen.lookup(hash[j]) else {
+            seen.insert(hash[j], j.to_u32())
+            continue
+        }
+        let k = first.to_u64()
+        if !w.col_alive[k] || !same_column(w, j, k) { continue }
+        let cheap = if w.cost[j] < w.cost[k] { j } else { k }
+        let dear = if cheap == j { k } else { j }
+        if w.lower[dear] == -INF || w.upper[cheap] < (implied[cheap] + INT_TOL).floor() { continue }
+        fix_col(mut w, dear, w.lower[dear])
+        seen.insert(hash[j], cheap.to_u32())
+    }
+}
+
+priv fn same_column(w: Work, j: u64, k: u64) -> bool {
+    if w.count[j] != w.count[k] { return false }
+    for i in w.cols[j] {
+        let iu = i.to_u64()
+        if !w.row_alive[iu] { continue }
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        for e in w.rows[iu] {
+            if e.col.to_u64() == j { a = e.val }
+            if e.col.to_u64() == k { b = e.val }
+        }
+        if a != b { return false }
+    }
+    true
+}

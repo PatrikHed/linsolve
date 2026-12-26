@@ -1,0 +1,213 @@
+/// Solving a model and reading the answer.
+namespace linsolve
+
+@derive(Copy, Eq, Show) pub enum Status {
+    /// The best solution there is, within the gap you asked for.
+    Optimal
+    /// No solution satisfies every constraint.
+    Infeasible
+    /// The objective can be improved forever.
+    Unbounded
+    /// Time ran out. `has_solution` says whether something was found, and `gap` how good it is.
+    TimeLimit
+    /// The node limit was reached; read it like `TimeLimit`.
+    NodeLimit
+    /// Rounding errors kept the solver from proving the result. A solution, if there is one, is
+    /// feasible but may not be the best.
+    Unproved
+}
+
+/// The status in plain words.
+pub fn Status.label(s: Status) -> str {
+    match s {
+        .Optimal => "optimal"
+        .Infeasible => "infeasible"
+        .Unbounded => "unbounded"
+        .TimeLimit => "time limit"
+        .NodeLimit => "node limit"
+        .Unproved => "unproved"
+    }
+}
+
+/// Limits and tolerances: `m.solve(time_limit: 60.0, gap: 0.01)`.
+@derive(Copy) pub struct Options {
+    /// In seconds.
+    pub time_limit: f64 = std.f64.INFINITY
+    /// Integer models stop when the solution is proved to be this close to the best, relative to its
+    /// size: `0.01` is one percent.
+    pub gap: f64 = 1e-4
+    /// The most branch-and-bound nodes to visit.
+    pub node_limit: u64 = 18_446_744_073_709_551_615
+}
+
+/// What `Model.solve` found.
+pub struct Solution {
+    pub status: Status
+    /// The objective in the model's own sense; `NaN` without a solution.
+    pub objective: f64
+    /// No solution can do better than this.
+    pub bound: f64
+    /// The value of every variable, or empty.
+    pub values: Vec<f64>
+    /// The value of every constraint's expression, or empty.
+    pub row_values: Vec<f64>
+    /// Filled for models without integer variables only.
+    pub duals: Vec<f64>
+    pub reduced_costs: Vec<f64>
+    pub nodes: u64
+    pub iterations: u64
+    pub seconds: f64
+}
+
+/// Whether there are values to read.
+pub fn Solution.has_solution(s: Solution) -> bool { !s.objective.is_nan() }
+
+/// The value of a variable. Traps when there is no solution.
+pub fn Solution.value(s: Solution, x: Var) -> f64 { s.values[x.index.to_u64()] }
+
+/// The value of an integer variable, as an integer.
+pub fn Solution.whole(s: Solution, x: Var) -> i64 { s.value(x).round().to_i64() }
+
+/// Whether a binary variable is 1.
+pub fn Solution.is_on(s: Solution, x: Var) -> bool { s.value(x) > 0.5 }
+
+/// The value of a linear expression.
+pub fn Solution.eval<T: Linear>(s: Solution, v: T) -> f64 {
+    let e = expr(v)
+    let sum = e.constant
+    for t in e.terms { sum += t.coef * s.value(t.x) }
+    sum
+}
+
+/// The value of a constraint's expression.
+pub fn Solution.row_value(s: Solution, r: Row) -> f64 { s.row_values[r.index.to_u64()] }
+
+/// How much the objective changes for each unit added to the constraint's right-hand side. Only for
+/// models without integer variables.
+pub fn Solution.dual(s: Solution, r: Row) -> f64 { s.duals[r.index.to_u64()] }
+
+/// How much the objective changes for each unit a variable is moved off its bound. Only for models
+/// without integer variables.
+pub fn Solution.reduced_cost(s: Solution, x: Var) -> f64 { s.reduced_costs[x.index.to_u64()] }
+
+/// The relative distance between `objective` and `bound`: 0 when proved optimal, infinite without a
+/// solution.
+pub fn Solution.gap(s: Solution) -> f64 {
+    if !s.has_solution() { return INF }
+    let gap = (s.objective - s.bound).abs()
+    if gap == 0.0 { 0.0 } else { gap / std.f64.max(s.objective.abs(), 1e-10) }
+}
+
+/// Solves the model on the calling thread. The model stays as it is, so change it and solve again as
+/// often as you like.
+pub fn Model.solve(m: Model, o: Options = .{}) -> Solution {
+    let start = std.perf.now_ns()
+    let p = m.to_problem()
+    let s = if p.has_integers() { from_mip(p, mip.solve(p, start_of(m), mip_options(o, start))) } else { solve_linear(p, deadline_of(o, start)) }
+    finish(m, p, start, move s)
+}
+
+/// Like `solve`, but searches integer models on every thread of the `Tasks` service, which a program
+/// provides with `provide { std.tasks.PoolTasks } { ... }`. Pays off for searches that take a second
+/// or more. Models without integer variables gain nothing.
+pub fn Model.solve_parallel(m: Model, o: Options = .{}) -> Solution needs { std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let p = m.to_problem()
+    let s = if p.has_integers() { from_mip(p, mip.solve_parallel(p, start_of(m), mip_options(o, start))) } else { solve_linear(p, deadline_of(o, start)) }
+    finish(m, p, start, move s)
+}
+
+/// The suggested start, with variables added since filled up.
+priv fn start_of(m: Model) -> Vec<f64> { if m.start.len() == 0 { [] } else { [if j < m.start.len() { m.start[j] } else { std.f64.NAN } for j in 0..m.lower.len()] } }
+
+priv fn deadline_of(o: Options, start: u64) -> u64 { if o.time_limit < 1e9 { start + (std.f64.max(o.time_limit, 0.0) * 1e9).to_u64() } else { std.u64.MAX } }
+
+priv fn mip_options(o: Options, start: u64) -> mip.Options { .{ deadline: deadline_of(o, start), node_limit: o.node_limit, rel_gap: o.gap } }
+
+/// Turns a minimisation's solution into the model's.
+priv fn finish(m: Model, p: lp.Problem, start: u64, move s: Solution) -> Solution {
+    if m.sense == .Maximize {
+        s.objective = 0.0 - s.objective
+        s.bound = 0.0 - s.bound
+        for v in mut s.duals { v = 0.0 - v }
+        for v in mut s.reduced_costs { v = 0.0 - v }
+    }
+    // Adding zero turns -0 into 0.
+    for v in mut s.values { v += 0.0 }
+    for v in mut s.duals { v += 0.0 }
+    for v in mut s.reduced_costs { v += 0.0 }
+    if s.values.len() > 0 { s.row_values = p.activity(s.values) }
+    s.seconds = (std.perf.now_ns() - start).to_f64() / 1e9
+    s
+}
+
+/// Starts integer solves of this model from an earlier solution.
+pub fn Model.start_from(mut m: Model, s: Solution) {
+    for j in 0..s.values.len() { m.set_start(Var { index: j.to_u32() }, s.values[j]) }
+}
+
+priv fn empty_solution(status: Status, bound: f64) -> Solution {
+    Solution { status, objective: std.f64.NAN, bound, values: [], row_values: [], duals: [], reduced_costs: [], nodes: 0, iterations: 0, seconds: 0.0 }
+}
+
+priv fn solve_linear(p: lp.Problem, deadline: u64) -> Solution {
+    let s = lp.Simplex.new(p)
+    s.deadline = deadline
+    let status = s.solve()
+    let out = empty_solution(.Unproved, -INF)
+    out.iterations = s.iterations
+    match status {
+        .Infeasible | .Cutoff => {
+            out.status = .Infeasible
+            out.bound = INF
+        }
+        .Unbounded => out.status = .Unbounded,
+        .TimeLimit | .IterationLimit => out.status = .TimeLimit,
+        .Trouble => out.status = .Unproved,
+        .Optimal => {
+            out.status = .Optimal
+            // Rounding may leave a value a hair outside its bounds.
+            for j in 0..s.n { out.values.push(std.f64.min(std.f64.max(s.value(j), p.lower[j]), p.upper[j])) }
+            out.objective = p.objective(out.values)
+            out.bound = out.objective
+            out.duals = [s.row_dual(i) for i in 0..s.m]
+            out.reduced_costs = [s.reduced_cost(j) for j in 0..s.n]
+        }
+    }
+    out
+}
+
+priv fn from_mip(p: lp.Problem, move r: mip.Outcome) -> Solution {
+    let status = match r.status {
+        .Optimal => Status.Optimal,
+        .Infeasible => Status.Infeasible,
+        .Unbounded => Status.Unbounded,
+        .TimeLimit => Status.TimeLimit,
+        .NodeLimit => Status.NodeLimit,
+        .Trouble => Status.Unproved,
+    }
+    let out = empty_solution(status, r.bound)
+    out.nodes = r.nodes
+    out.iterations = r.iterations
+    if r.x.len() > 0 {
+        out.objective = p.objective(r.x)
+        let mip.Outcome { x, .. } = move r
+        out.values = move x
+    }
+    out
+}
+
+/// The variables that are not zero and their values, one to a line. Empty without a solution.
+pub fn Solution.table(s: Solution, m: Model) -> str {
+    let width: u64 = 0
+    for j in 0..s.values.len() { if s.values[j].abs() > 1e-9 { width = std.num.max(width, m.var_names[j].len()) } }
+    let out = ""
+    for j in 0..s.values.len() {
+        if s.values[j].abs() <= 1e-9 { continue }
+        out.push(m.var_names[j])
+        for _ in m.var_names[j].len()..width + 2 { out.push(" ") }
+        std.text.push_f64_trimmed(mut out, s.values[j], 6)
+        out.push("\n")
+    }
+    out
+}

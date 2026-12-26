@@ -1,0 +1,149 @@
+/// Writing models as text: MPS for other solvers, LP format for people.
+namespace linsolve
+
+/// The model in free MPS format. Names with spaces, and repeated names, are replaced by `x1`, `c1`
+/// and so on.
+pub fn Model.to_mps(m: Model) -> str {
+    let vars = safe_names(m.var_names, "x")
+    let rows = safe_names(m.row_names, "c")
+    let out = "NAME ${if m.name.is_empty() { "model" } else { m.name.replace(" ", "_") }}\n"
+    if m.sense == .Maximize { out.push("OBJSENSE\n    MAX\n") }
+    out.push("ROWS\n N  OBJ\n")
+    for i in 0..m.row_lower.len() {
+        let lo = m.row_lower[i]
+        let hi = m.row_upper[i]
+        out.push(if lo == hi { " E  " } else if hi < INF { " L  " } else if lo > -INF { " G  " } else { " N  " })
+        out.push(rows[i])
+        out.push("\n")
+    }
+    out.push("COLUMNS\n")
+    let cols = m.rows.transpose(m.lower.len())
+    let marked = false
+    let markers: u64 = 0
+    for j in 0..m.lower.len() {
+        if m.integer[j] != marked {
+            marked = m.integer[j]
+            markers += 1
+            out.push("    M$markers  'MARKER'  ${if marked { "'INTORG'" } else { "'INTEND'" }}\n")
+        }
+        // The objective entry also declares columns that appear nowhere else.
+        if m.cost[j] != 0.0 || cols.start[j] == cols.start[j + 1] { push_entry(mut out, vars[j], "OBJ", m.cost[j]) }
+        for k in cols.start[j]..cols.start[j + 1] { push_entry(mut out, vars[j], rows[cols.index[k].to_u64()], cols.value[k]) }
+    }
+    if marked { out.push("    M${markers + 1}  'MARKER'  'INTEND'\n") }
+    out.push("RHS\n")
+    if m.offset != 0.0 { push_entry(mut out, "RHS", "OBJ", -m.offset) }
+    let ranges = ""
+    for i in 0..m.row_lower.len() {
+        let lo = m.row_lower[i]
+        let hi = m.row_upper[i]
+        let rhs = if hi < INF { hi } else { lo }
+        if rhs != 0.0 && !rhs.is_infinite() { push_entry(mut out, "RHS", rows[i], rhs) }
+        if lo != hi && lo > -INF && hi < INF { push_entry(mut ranges, "RNG", rows[i], hi - lo) }
+    }
+    if !ranges.is_empty() {
+        out.push("RANGES\n")
+        out.push(ranges)
+    }
+    out.push("BOUNDS\n")
+    for j in 0..m.lower.len() {
+        let lo = m.lower[j]
+        let hi = m.upper[j]
+        if lo == hi {
+            push_bound(mut out, "FX", vars[j], lo)
+        } else if lo == -INF && hi == INF {
+            out.push(" FR BND  ${vars[j]}\n")
+        } else {
+            if lo == -INF { out.push(" MI BND  ${vars[j]}\n") } else if lo != 0.0 || m.integer[j] { push_bound(mut out, "LO", vars[j], lo) }
+            if hi < INF { push_bound(mut out, "UP", vars[j], hi) } else if m.integer[j] { out.push(" PL BND  ${vars[j]}\n") }
+        }
+    }
+    out.push("ENDATA\n")
+    out
+}
+
+priv fn push_entry(mut out: str, col: str, row: str, v: f64) {
+    out.push("    ")
+    out.push(col)
+    out.push("  ")
+    out.push(row)
+    out.push("  ")
+    std.text.push_f64_shortest_compact(mut out, v)
+    out.push("\n")
+}
+
+priv fn push_bound(mut out: str, kind: str, col: str, v: f64) {
+    out.push(" ")
+    out.push(kind)
+    out.push(" BND  ")
+    out.push(col)
+    out.push("  ")
+    std.text.push_f64_shortest_compact(mut out, v)
+    out.push("\n")
+}
+
+/// The names as they are when every one is usable and distinct, else numbered ones.
+priv fn safe_names(names: Vec<str>, prefix: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let good = true
+    for name in names {
+        let b: [u8] = name
+        if b.len() == 0 || name == "OBJ" { good = false }
+        for c in b { if c <= ' ' { good = false } }
+        if !seen.insert(name.clone()) { good = false }
+    }
+    if good { return names.clone() }
+    ["$prefix${i + 1}" for i in 0..names.len()]
+}
+
+/// The model as readable text, in the LP format many solvers also read.
+pub fn Model.to_lp(m: Model) -> str {
+    let out = if m.sense == .Maximize { "maximize\n  obj:" } else { "minimize\n  obj:" }
+    let first = true
+    for j in 0..m.cost.len() { if m.cost[j] != 0.0 { push_term(mut out, mut first, m.cost[j], m.var_names[j]) } }
+    if m.offset != 0.0 || first { push_term(mut out, mut first, m.offset, "") }
+    out.push("\nsubject to\n")
+    for i in 0..m.row_lower.len() {
+        let lo = m.row_lower[i]
+        let hi = m.row_upper[i]
+        if lo == -INF && hi == INF { continue }
+        out.push("  ${m.row_names[i]}:")
+        if lo > -INF && hi < INF && lo != hi { out.push(" ${num(lo)} <=") }
+        first = true
+        for k in m.rows.start[i]..m.rows.start[i + 1] { push_term(mut out, mut first, m.rows.value[k], m.var_names[m.rows.index[k].to_u64()]) }
+        if first { out.push(" 0") }
+        out.push(if lo == hi { " = ${num(lo)}\n" } else if hi < INF { " <= ${num(hi)}\n" } else { " >= ${num(lo)}\n" })
+    }
+    out.push("bounds\n")
+    for j in 0..m.lower.len() {
+        let lo = m.lower[j]
+        let hi = m.upper[j]
+        let name: view str = m.var_names[j]
+        if lo == -INF && hi == INF { out.push("  $name free\n") } else if lo == hi { out.push("  $name = ${num(lo)}\n") } else if hi < INF {
+            out.push(if lo == -INF { "  -inf <= $name <= ${num(hi)}\n" } else { "  ${num(lo)} <= $name <= ${num(hi)}\n" })
+        } else if lo == -INF || lo != 0.0 { out.push("  $name >= ${num(lo)}\n") }
+    }
+    if m.integer.contains(true) {
+        out.push("general\n")
+        for j in 0..m.lower.len() { if m.integer[j] { out.push("  ${m.var_names[j]}\n") } }
+    }
+    out.push("end\n")
+    out
+}
+
+priv fn push_term(mut out: str, mut first: bool, c: f64, name: str) {
+    if first { out.push(if c < 0.0 { " -" } else { " " }) } else { out.push(if c < 0.0 { " - " } else { " + " }) }
+    first = false
+    let a = c.abs()
+    if a != 1.0 || name.is_empty() {
+        std.text.push_f64_shortest_compact(mut out, a)
+        if !name.is_empty() { out.push(" ") }
+    }
+    out.push(name)
+}
+
+priv fn num(v: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    out
+}

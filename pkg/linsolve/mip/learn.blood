@@ -1,0 +1,230 @@
+/// Learning from closed nodes.
+///
+/// The dual solution of a node's LP that is infeasible, or no better than the best solution, sums
+/// the rows and the objective into a single inequality. The inequality holds everywhere and the
+/// node's bounds violate it. Rounding turns it into a cut that also closes similar nodes elsewhere,
+/// often before their LP is solved.
+namespace linsolve.mip
+
+/// The most lessons to remember.
+priv const MOST_LESSONS: u64 = 1000
+
+/// A cut learnt from a closed node.
+pub struct Lesson {
+    pub cut: Cut
+    /// Whether it did something since it was last considered for replacement.
+    pub busy: bool
+}
+
+/// Learns from the node LP just solved, which ended as `status` with the bounds now in the domain.
+pub fn learn_from_closed(mut s: Solver, status: linsolve.lp.Status) {
+    if s.sep.n == 0 || s.lesson_room == 0 { return }
+    let sep = std.mem.replace(mut s.sep, Separator.new())
+    let y: Vec<(u32, f64)> = []
+    if status == .Infeasible {
+        for i in s.lp.rho.idx {
+            let v = s.lp.rho.val[i.to_u64()] / s.lp.scale[sep.n + i.to_u64()]
+            if v.abs() > 1e-9 { y.push((i, v)) }
+        }
+        // The ray says which rows conflict, but not from which side.
+        if !conclude(mut s, mut sep, y, 1.0, false) { let _ = conclude(mut s, mut sep, y, -1.0, false) }
+    } else if s.best < INF {
+        for i in 0..s.lp.m {
+            let v = s.lp.row_dual(i)
+            if v.abs() > 1e-9 { y.push((i.to_u32(), v)) }
+        }
+        let _ = conclude(mut s, mut sep, y, 1.0, true)
+    }
+    s.sep = move sep
+}
+
+/// Every solution worth finding satisfies `(c - y A) x <= cutoff - (least value of y A x)`, whatever
+/// `y` is; without `priced`, `c` and the cutoff are zero. Keeps a rounded form of that if the
+/// domain's bounds violate it. Returns whether they do.
+priv fn conclude(mut s: Solver, mut sep: Separator, y: Vec<(u32, f64)>, sign: f64, priced: bool) -> bool {
+    let rhs: f64 = 0.0
+    sep.sum.clear()
+    if priced {
+        rhs = s.cutoff() - s.p.offset
+        for j in 0..sep.n { if s.p.cost[j] != 0.0 { sep.sum.add(j.to_u32(), s.p.cost[j]) } }
+    }
+    let size = std.f64.max(1.0, rhs.abs())
+    for e in y {
+        let i = e.0.to_u64()
+        let v = sign * e.1
+        let least = v * (if v > 0.0 { sep.row_lower[i] } else { sep.row_upper[i] })
+        if least.is_infinite() {
+            // A multiplier of the wrong sign is rounding when it is tiny, and may be left out.
+            if v.abs() < 1e-7 { continue }
+            return false
+        }
+        rhs -= least
+        size = std.f64.max(size, least.abs())
+        for k in sep.rows.start[i]..sep.rows.start[i + 1] { sep.sum.add(sep.rows.index[k], -(v * sep.rows.value[k])) }
+    }
+
+    // Continuous terms go to the bound that makes them smallest, or to one that follows an integer
+    // column when the domain's bounds came from there.
+    let extra: Vec<(u32, f64)> = []
+    for c in sep.sum.idx {
+        let j = c.to_u64()
+        let a = sep.sum.val[j]
+        if s.p.integer[j] || a.abs() < 1e-12 { continue }
+        let base = if a > 0.0 { s.root_lower[j] } else { s.root_upper[j] }
+        if (if a > 0.0 { sep.lower_by[j] } else { sep.upper_by[j] }) is .Some(b) {
+            let of = b.y.to_u64()
+            let here = b.base + b.slope * (if (b.slope > 0.0) == (a > 0.0) { s.dom.lower[of] } else { s.dom.upper[of] })
+            if a * (here - base) > 1e-9 || base.is_infinite() {
+                rhs -= a * b.base
+                size = std.f64.max(size, (a * b.base).abs())
+                extra.push((b.y, a * b.slope))
+                continue
+            }
+        }
+        if base.is_infinite() {
+            // The simplex leaves traces of this size in what should be zero.
+            if a.abs() < 1e-9 { continue }
+            return false
+        }
+        rhs -= a * base
+        size = std.f64.max(size, (a * base).abs())
+    }
+    for e in extra { sep.sum.add(e.0, e.1) }
+
+    // Integer terms start from the root's bounds; `at` says how far the domain has moved them.
+    if sep.x.len() != sep.n { sep.x = Vec.filled(sep.n, 0.0) }
+    sep.items.clear()
+    let excess: f64 = 0.0
+    for c in sep.sum.idx {
+        let j = c.to_u64()
+        let a = sep.sum.val[j]
+        if !s.p.integer[j] || a.abs() < 1e-12 { continue }
+        let base = if a > 0.0 { s.root_lower[j] } else { s.root_upper[j] }
+        if base.is_infinite() {
+            if a.abs() < 1e-9 { continue }
+            return false
+        }
+        rhs -= a * base
+        size = std.f64.max(size, (a * base).abs())
+        if a.abs() < 1e-9 || s.root_lower[j] == s.root_upper[j] { continue }
+        let here = if a > 0.0 { s.dom.lower[j] } else { s.dom.upper[j] }
+        let at = (here - base).abs()
+        excess += a.abs() * at
+        sep.x[j] = here
+        sep.items.push(Item { id: c, shift: if a > 0.0 { .Lower } else { .Upper }, integer: true, coef: a.abs(), at, cap: s.root_upper[j] - s.root_lower[j] })
+    }
+    if excess - rhs <= 1e-6 * size { return false }
+    if rhs < 0.0 { return true }
+
+    sep.cuts.clear()
+    let items = sep.items.clone()
+    round_items(s, mut sep, rhs)
+    sep.items = move items
+    cover_items(s, mut sep, rhs)
+    let best = Cut { index: [], value: [], rhs: 0.0, efficacy: 0.0 }
+    let found: Vec<Cut> = std.mem.take(mut sep.cuts)
+    for c in move found { if c.efficacy > best.efficacy { best = move c } }
+    if best.index.len() > 0 && best.index.len() <= 50 + sep.n / 10 { remember(mut s, move best) }
+    true
+}
+
+/// Adds a lesson, in the place of one that has been idle if there are many.
+priv fn remember(mut s: Solver, move cut: Cut) {
+    s.lesson_terms += cut.index.len()
+    let lesson = Lesson { cut: move cut, busy: true }
+    if s.lessons.len() < MOST_LESSONS && s.lesson_terms < s.lesson_room {
+        s.lessons.push(move lesson)
+        return
+    }
+    while true {
+        s.lesson_hand = if s.lesson_hand + 1 < s.lessons.len() { s.lesson_hand + 1 } else { 0 }
+        if !s.lessons[s.lesson_hand].busy { break }
+        s.lessons[s.lesson_hand].busy = false
+    }
+    s.lesson_terms -= s.lessons[s.lesson_hand].cut.index.len()
+    s.lessons[s.lesson_hand] = move lesson
+}
+
+/// Propagates the rows and the lessons until neither has more to say. Returns `false` when they
+/// conflict.
+pub fn Solver.settle(mut s: Solver) -> bool {
+    if !s.dom.propagate(s.p, s.rows) { return false }
+    if s.lessons.len() == 0 { return true }
+    let mark = s.dom.trail.len()
+    let fine = apply_lessons(mut s)
+    s.lesson_uses += 1
+    if !fine || s.dom.trail.len() > mark { s.lesson_hits += 1 }
+    if s.lesson_uses >= 500 { review_lessons(mut s) }
+    fine
+}
+
+/// Makes room for more lessons while they are useful, and drops them when they are not.
+priv fn review_lessons(mut s: Solver) {
+    // Looking at every lesson should cost less than the LP does.
+    let most = 1000 + 3 * (s.p.cols.nonzeros() + s.p.col_count() + s.p.row_count())
+    if s.lesson_hits * 10 < s.lesson_uses { s.lesson_room /= 2 } else if s.lesson_hits * 4 > s.lesson_uses { s.lesson_room = std.num.min(2 * s.lesson_room, most) }
+    s.lesson_uses = 0
+    s.lesson_hits = 0
+    if s.lesson_room < 200 { s.lesson_room = 0 }
+    if s.lesson_terms <= s.lesson_room { return }
+    s.lesson_terms = 0
+    let old: Vec<Lesson> = std.mem.take(mut s.lessons)
+    for busy in [true, false] {
+        for l in old {
+            if l.busy != busy || s.lesson_terms + l.cut.index.len() > s.lesson_room { continue }
+            s.lesson_terms += l.cut.index.len()
+            s.lessons.push(Lesson { cut: l.cut.clone(), busy: false })
+        }
+    }
+    s.lesson_hand = 0
+}
+
+priv fn apply_lessons(mut s: Solver) -> bool {
+    for _ in 0..5u64 {
+        let mark = s.dom.trail.len()
+        for l in mut s.lessons {
+            let slack = l.cut.rhs
+            for k in 0..l.cut.index.len() {
+                let j = l.cut.index[k].to_u64()
+                let a = l.cut.value[k]
+                slack -= a * (if a > 0.0 { s.dom.lower[j] } else { s.dom.upper[j] })
+            }
+            let tol = 1e-6 * std.f64.max(1.0, l.cut.rhs.abs())
+            if slack < -tol {
+                l.busy = true
+                return false
+            }
+            for k in 0..l.cut.index.len() {
+                let j = l.cut.index[k].to_u64()
+                let a = l.cut.value[k]
+                if !s.p.integer[j] || a.abs() * (s.dom.upper[j] - s.dom.lower[j]) <= slack + tol { continue }
+                l.busy = true
+                let room = std.f64.max(slack, 0.0) / a
+                s.dom.tighten(s.p, j.to_u32(), a > 0.0, (if a > 0.0 { s.dom.lower[j] } else { s.dom.upper[j] }) + room)
+            }
+        }
+        if s.dom.failed { return false }
+        if s.dom.trail.len() == mark { return true }
+        if !s.dom.propagate(s.p, s.rows) { return false }
+    }
+    true
+}
+
+/// Offers the lessons that the point violates as cuts.
+pub fn from_lessons(mut s: Solver, mut sep: Separator) {
+    for l in mut s.lessons {
+        let act: f64 = 0.0
+        let norm: f64 = 0.0
+        for k in 0..l.cut.index.len() {
+            let v = l.cut.value[k]
+            act += v * sep.x[l.cut.index[k].to_u64()]
+            norm += v * v
+        }
+        let by = (act - l.cut.rhs) / norm.sqrt()
+        if by < 1e-3 { continue }
+        l.busy = true
+        let c = l.cut.clone()
+        c.efficacy = by
+        sep.cuts.push(move c)
+    }
+}

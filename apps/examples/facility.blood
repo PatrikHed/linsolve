@@ -1,0 +1,46 @@
+/// Which warehouses to open, and which of them serves each customer. An integer model with yes/no
+/// decisions, solved on every core.
+///
+/// Run it with `blood run --release examples.facility.main`.
+namespace examples.facility
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let customers: u64 = 30
+    let sites: u64 = 10
+    // Made-up places on a grid; any formula that spreads them out will do.
+    let site = [((i * 37 % 100).to_f64(), (i * 61 % 100).to_f64()) for i in 0..sites]
+    let home = [((j * 53 % 100).to_f64(), (j * 29 % 100).to_f64()) for j in 0..customers]
+    let demand = [(5 + j * 7 % 16).to_f64() for j in 0..customers]
+    let capacity = 120.0
+
+    let m = linsolve.Model.new("facility")
+    let open = m.vars("open", sites, kind: .Binary)
+    let serve = m.vars2("serve", customers, sites, kind: .Binary)
+    for j in 0..customers {
+        m.constrain("served[$j]", linsolve.sum(serve[j]).equals(1.0))
+        for i in 0..sites { m.constrain("only_open[$j,$i]", serve[j][i].le_expr(open[i])) }
+    }
+    for i in 0..sites {
+        let load = linsolve.sum_over(customers, { j => serve[j][i].times(demand[j]) })
+        m.constrain("capacity[$i]", load.le_expr(open[i].times(capacity)))
+    }
+    let cost = linsolve.Expr.new()
+    for i in 0..sites { cost.add(open[i].times(300.0 + (i * 17 % 90).to_f64())) }
+    for j in 0..customers {
+        for i in 0..sites {
+            let away = (site[i].0 - home[j].0).hypot(site[i].1 - home[j].1)
+            cost.add(serve[j][i].times(away))
+        }
+    }
+    m.minimize(cost)
+
+    let s = provide { std.tasks.PoolTasks } { m.solve_parallel(time_limit: 30.0, gap: 0.001) }
+    let out = "${s.status.label()}: cost ${std.text.fmt_f64_fixed(s.objective, 1)}, at most ${std.text.fmt_f64_fixed(s.gap() * 100.0, 2)}% from the best, ${std.text.fmt_f64_fixed(s.seconds, 2)} s\n"
+    for i in 0..sites {
+        if s.is_on(open[i]) {
+            let list = [j for j in 0..customers if s.is_on(serve[j][i])]
+            out.push("warehouse $i serves $list\n")
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}

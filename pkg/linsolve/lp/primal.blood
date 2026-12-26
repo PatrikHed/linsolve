@@ -1,0 +1,204 @@
+/// The primal simplex, for a basis that is already primal feasible: devex pricing and a Harris
+/// ratio test. It finishes what the dual simplex leaves after its costs are put back.
+namespace linsolve.lp
+
+/// Improves a primal feasible basis until no reduced cost has the wrong sign. With `careful`,
+/// bounds are not perturbed when the steps stall.
+pub fn Simplex.primal_simplex(mut s: Simplex, careful: bool) -> Status {
+    let nn = s.n + s.m
+    for j in 0..nn { s.devex[j] = 1.0 }
+    let fresh = false
+    let stalled: u64 = 0
+    let trouble: u64 = 0
+    // The true bounds, once stalling has made us relax them.
+    let lower: Vec<f64> = []
+    let upper: Vec<f64> = []
+    let status = Status.Optimal
+    while true {
+        if s.iterations >= s.iteration_limit {
+            status = .IterationLimit
+            break
+        }
+        if s.iterations % 32 == 0 && s.out_of_time() {
+            status = .TimeLimit
+            break
+        }
+        if s.factor.is_stale() {
+            primal_rebuild(mut s)
+            fresh = true
+        }
+
+        // Entering variable.
+        let q = choose_column(s)
+        if q == NONE {
+            if fresh || s.factor.updates == 0 { break }
+            primal_rebuild(mut s)
+            fresh = true
+            continue
+        }
+        let qu = q.to_u64()
+        let up: f64 = if s.d[qu] < 0.0 { 1.0 } else { -1.0 }
+        s.load_column(qu)
+        s.factor.ftran(mut s.aq, s.dens_aq, true)
+        s.dens_aq = 0.9 * s.dens_aq + 0.1 * s.aq.density()
+
+        // Leaving slot.
+        let (r, step) = primal_ratio(s, up)
+        let range = s.upper[qu] - s.lower[qu]
+        if range <= step {
+            if range == INF {
+                if fresh || s.factor.updates == 0 {
+                    status = .Unbounded
+                    break
+                }
+                primal_rebuild(mut s)
+                fresh = true
+                continue
+            }
+            // The entering variable reaches its own other bound first.
+            move_basics(mut s, up * range)
+            s.state[qu] = if up > 0.0 { AT_UPPER } else { AT_LOWER }
+            s.x[qu] = if up > 0.0 { s.upper[qu] } else { s.lower[qu] }
+            s.iterations += 1
+            continue
+        }
+        let alpha = s.aq.val[r]
+
+        // Pivot row.
+        s.rho.clear()
+        s.rho.add(r.to_u32(), 1.0)
+        s.factor.btran(mut s.rho, s.dens_rho, true)
+        s.dens_rho = 0.9 * s.dens_rho + 0.1 * s.rho.density()
+        s.price()
+        let alpha_row = s.row.val[qu]
+        if (alpha - alpha_row).abs() > 1e-7 * (1.0 + alpha.abs()) && !fresh && s.factor.updates > 0 {
+            trouble += 1
+            if trouble > 50 {
+                status = .Trouble
+                break
+            }
+            primal_rebuild(mut s)
+            fresh = true
+            continue
+        }
+
+        let p = s.head[r].to_u64()
+        let falls = up * alpha > 0.0
+        move_basics(mut s, up * step)
+        s.x[qu] += up * step
+        s.x[p] = if falls { s.lower[p] } else { s.upper[p] }
+
+        let theta_d = s.d[qu] / alpha
+        let wq = s.devex[qu]
+        for j in s.row.idx {
+            let ju = j.to_u64()
+            if s.state[ju] == BASIC { continue }
+            let v = s.row.val[ju]
+            s.d[ju] -= theta_d * v
+            let k = v / alpha
+            s.devex[ju] = std.f64.max(s.devex[ju], k * k * wq)
+        }
+        s.d[qu] = 0.0
+        s.d[p] = -theta_d
+        s.devex[p] = std.f64.max(wq / (alpha * alpha), 1.0)
+        s.exchange(r, qu, if falls { AT_LOWER } else { AT_UPPER })
+        s.weight[r] = 1.0
+        let error = s.factor.update(r.to_u32(), alpha)
+        s.iterations += 1
+        fresh = false
+        if error > 1e-6 {
+            primal_rebuild(mut s)
+            fresh = true
+        }
+
+        // Many steps of length zero: widen the bounds a little to break the ties.
+        stalled = if step < 1e-9 { stalled + 1 } else { 0 }
+        if stalled > 50 && lower.len() == 0 && !careful {
+            lower = s.lower.clone()
+            upper = s.upper.clone()
+            for j in 0..nn {
+                if s.state[j] != BASIC && s.state[j] != AT_LOWER && s.state[j] != AT_UPPER { continue }
+                let by = 5e-7 * (1.0 + s.noise[j])
+                if s.lower[j] > -INF { s.lower[j] -= by * (1.0 + s.lower[j].abs()) }
+                if s.upper[j] < INF { s.upper[j] += by * (1.0 + s.upper[j].abs()) }
+                if s.state[j] != BASIC { s.rest(j) }
+            }
+            primal_rebuild(mut s)
+        }
+    }
+    if lower.len() > 0 {
+        s.lower = move lower
+        s.upper = move upper
+        for j in 0..nn { if s.state[j] != BASIC { s.rest(j) } }
+        s.compute_primal()
+    }
+    status
+}
+
+priv fn primal_rebuild(mut s: Simplex) {
+    if s.factor.updates > 0 { s.refactor() }
+    s.compute_dual()
+    s.compute_primal()
+}
+
+/// The nonbasic variable with the best weighted reduced cost, or `NONE`.
+priv fn choose_column(s: Simplex) -> u32 {
+    let best: u32 = NONE
+    let top: f64 = 0.0
+    for j in 0..s.n + s.m {
+        let st = s.state[j]
+        if st == BASIC || st == FIXED { continue }
+        let d = s.d[j]
+        if d.abs() <= s.dual_tol || (st == AT_LOWER && d > 0.0) || (st == AT_UPPER && d < 0.0) { continue }
+        if d * d > top * s.devex[j] {
+            top = d * d / s.devex[j]
+            best = j.to_u32()
+        }
+    }
+    best
+}
+
+/// `x_B -= step * aq`.
+priv fn move_basics(mut s: Simplex, step: f64) {
+    if step == 0.0 { return }
+    for i in s.aq.idx {
+        let iu = i.to_u64()
+        s.x[s.head[iu].to_u64()] -= step * s.aq.val[iu]
+    }
+}
+
+/// How far the entering variable can go, and the slot that stops it (`m` when none does).
+priv fn primal_ratio(s: Simplex, up: f64) -> (u64, f64) {
+    let updates = s.factor.updates
+    let tiny: f64 = if updates < 10 { 1e-9 } else if updates < 20 { 1e-8 } else { 1e-7 }
+    let relaxed: f64 = INF
+    for i in s.aq.idx {
+        let iu = i.to_u64()
+        let a = up * s.aq.val[iu]
+        let j = s.head[iu].to_u64()
+        if a > tiny {
+            if s.lower[j] > -INF { relaxed = std.f64.min(relaxed, (s.x[j] - s.lower[j] + s.primal_tol) / a) }
+        } else if a < -tiny {
+            if s.upper[j] < INF { relaxed = std.f64.min(relaxed, (s.x[j] - s.upper[j] - s.primal_tol) / a) }
+        }
+    }
+    if relaxed == INF { return (s.m, INF) }
+    let best = s.m
+    let size: f64 = 0.0
+    let step: f64 = 0.0
+    for i in s.aq.idx {
+        let iu = i.to_u64()
+        let a = up * s.aq.val[iu]
+        if a.abs() <= tiny || a.abs() <= size { continue }
+        let j = s.head[iu].to_u64()
+        let bound = if a > 0.0 { s.lower[j] } else { s.upper[j] }
+        if bound.is_infinite() { continue }
+        let ratio = (s.x[j] - bound) / a
+        if ratio <= relaxed {
+            best = iu
+            size = a.abs()
+            step = ratio
+        }
+    }
+    (best, std.f64.max(step, 0.0))
+}

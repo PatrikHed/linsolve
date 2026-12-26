@@ -1,0 +1,277 @@
+/// Finding good solutions early: rounding, diving, and small searches around known points.
+namespace linsolve.mip
+
+@derive(Copy, Eq) priv enum Dive {
+    /// Nearest to whole first.
+    Nearest
+    /// Largest fraction first, rounded up.
+    Largest
+    /// Fewest blocking rows first.
+    Locks
+    /// Towards the best solution.
+    Guided
+    /// Where pseudocosts expect the least harm.
+    Cost
+}
+
+/// Rounds the LP point in the direction no row objects to, if every column has one.
+priv fn try_rounding(mut s: Solver) {
+    for c in s.fracs {
+        let j = c.to_u64()
+        if s.down_locks[j] > 0 && s.up_locks[j] > 0 { return }
+    }
+    let x = s.lp_point()
+    for c in s.fracs {
+        let j = c.to_u64()
+        x[j] = if s.down_locks[j] == 0 && (s.up_locks[j] > 0 || s.p.cost[j] >= 0.0) { x[j].floor() } else { x[j].ceil() }
+    }
+    let _ = s.offer(move x)
+}
+
+/// Whether heuristics have used less than their share of the iterations.
+priv fn wants_dive(s: Solver) -> bool {
+    if s.node_count % 10 != 1 { return false }
+    // Try harder while the best solution is missing or far from the bound.
+    let share: u64 = if s.best_x.len() == 0 { 2 } else if s.best - s.root_bound > 0.005 * s.best.abs() { 4 } else { 8 }
+    s.heuristic_iterations * share < s.total_iterations + 2000 / s.team
+}
+
+priv fn root_heuristics(mut s: Solver) {
+    if s.fracs.len() == 0 { return }
+    try_rounding(mut s)
+    // After a restart the tree's own heuristics carry on instead.
+    if s.o.again && s.best_x.len() > 0 { return }
+    fix_and_propagate(mut s)
+    for kind in [Dive.Largest, Dive.Locks, Dive.Nearest] {
+        if s.out_of_time() || s.root_bound >= s.cutoff() { return }
+        dive(mut s, kind)
+    }
+    if s.o.depth >= 2 { return }
+    // Small searches grow until they become too much work.
+    let allowed = 3 * s.total_iterations / 2 + 4000
+    let failures: u64 = 0
+    let near_best = false
+    for _ in 0..8u64 {
+        if s.out_of_time() || s.root_bound >= s.cutoff() || s.total_iterations > allowed { return }
+        let old = s.best
+        let share = s.fix_share
+        let finished = neighbourhood(mut s, near_best)
+        if s.best == old && !finished { failures += 1 }
+        // The next one would be the same again when it cannot fix more and has no solution to use.
+        if failures >= 2 || (failures > 0 && s.fix_share == share && s.best == INF) { return }
+        near_best = s.best_x.len() > 0 && !near_best
+    }
+}
+
+priv fn tree_heuristics(mut s: Solver) {
+    let turn = s.heuristic_turn % 6
+    s.heuristic_turn += 1
+    if turn % 2 == 1 && s.o.depth < 2 {
+        let _ = neighbourhood(mut s, s.best_x.len() > 0 && turn != 3)
+        return
+    }
+    let kind = if turn == 0 && s.best_x.len() > 0 { Dive.Guided } else if turn == 2 { Dive.Largest } else if turn == 4 { Dive.Cost } else { Dive.Locks }
+    dive(mut s, kind)
+}
+
+/// Fixes integers one after the other near the LP point, propagating each time.
+priv fn fix_and_propagate(mut s: Solver) {
+    let shot = s.lp.snapshot()
+    let mark = s.dom.trail.len()
+    let x = s.lp_point()
+    let list: Vec<(f64, u32)> = []
+    for j in 0..x.len() { if s.p.integer[j] { list.push(((x[j] - x[j].round()).abs(), j.to_u32())) } }
+    list.sort_by { (a: (f64, u32), b: (f64, u32)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let good = for e in list {
+        let j = e.1.to_u64()
+        let lo = s.dom.lower[j]
+        let hi = s.dom.upper[j]
+        if lo == hi { continue }
+        let v = std.f64.min(std.f64.max(x[j].round(), lo), hi)
+        let here = s.dom.trail.len()
+        s.dom.tighten(s.p, e.1, false, v)
+        s.dom.tighten(s.p, e.1, true, v)
+        if s.dom.propagate(s.p, s.rows) { continue }
+        // Try the neighbour on the other side once.
+        s.dom.undo_to(s.p, here)
+        let w = if v > x[j] || v == hi { v - 1.0 } else { v + 1.0 }
+        if w < lo || w > hi { break false }
+        s.dom.tighten(s.p, e.1, false, w)
+        s.dom.tighten(s.p, e.1, true, w)
+        if !s.dom.propagate(s.p, s.rows) { break false }
+    } else { true }
+    if good {
+        let before = s.total_iterations
+        if s.solve_lp(5000) == .Optimal {
+            let point = s.lp_point()
+            s.offer(move point)
+        }
+        s.heuristic_iterations += s.total_iterations - before
+    }
+    s.dom.undo_to(s.p, mark)
+    s.sync()
+    s.lp.restore(shot)
+}
+
+/// A rounding a dive could do next; lower scores go first.
+@derive(Copy) priv struct Rounding {
+    pub score: f64
+    pub col: u32
+    pub up: bool
+    /// How far the LP value is from the rounded one.
+    pub far: f64
+}
+
+/// The roundings of the fractional columns, best first.
+priv fn rank_roundings(s: Solver, kind: Dive) -> Vec<Rounding> {
+    let list: Vec<Rounding> = Vec.with_capacity(s.fracs.len())
+    for c in s.fracs {
+        let j = c.to_u64()
+        let v = s.lp.value(j)
+        let f = v - v.floor()
+        let up = f > 0.5
+        let score: f64 = 0.0
+        match kind {
+            .Nearest => score = if up { 1.0 - f } else { f },
+            .Largest => {
+                // Rounding up settles more in packing and assignment rows than rounding down.
+                up = f >= 0.1
+                score = if up { 1.0 - f } else { 2.0 + f }
+            }
+            .Locks => {
+                let dn = s.down_locks[j]
+                let hi = s.up_locks[j]
+                up = if dn == hi { up } else { hi < dn }
+                score = std.num.min(dn, hi).to_f64() + if up { 1.0 - f } else { f }
+            }
+            .Guided => {
+                up = s.best_x[j] > v
+                score = if up { 1.0 - f } else { f }
+            }
+            .Cost => {
+                let dn = s.down[j].per_unit(1.0)
+                let hi = s.up[j].per_unit(1.0)
+                if f > 0.3 && f < 0.7 { up = hi * (1.0 - f) < dn * f }
+                score = if up { hi * (1.0 - f) / (dn * f + 1e-6) } else { dn * f / (hi * (1.0 - f) + 1e-6) }
+            }
+        }
+        list.push(Rounding { score, col: c, up, far: if up { 1.0 - f } else { f } })
+    }
+    list.sort_by { (a: Rounding, b: Rounding) -> Ordering => if a.score < b.score { .Less } else if a.score > b.score { .Greater } else { a.col.cmp(b.col) } }
+    list
+}
+
+/// Follows one path down the tree: rounds the best candidate and those that are nearly whole, then
+/// solves the LP again.
+priv fn dive(mut s: Solver, kind: Dive) {
+    let shot = s.lp.snapshot()
+    let mark = s.dom.trail.len()
+    let fracs = s.fracs.clone()
+    let before = s.total_iterations
+    let allowed = std.num.min(before + std.num.max(s.total_iterations / 4, 3000), s.o.iteration_limit)
+    let retries: u64 = 4
+    let level = mark
+    while s.fracs.len() > 0 && s.total_iterations < allowed && !s.out_of_time() {
+        let list = rank_roundings(s, kind)
+        let most = 1 + list.len() / 5
+        let done: u64 = 0
+        let ok = true
+        for t in list {
+            if done > 0 && (done >= most || t.far > 0.2) { break }
+            let j = t.col.to_u64()
+            let v = s.lp.value(j)
+            let to = if t.up { v.ceil() } else { v.floor() }
+            if s.dom.lower[j] == s.dom.upper[j] || to < s.dom.lower[j] || to > s.dom.upper[j] { continue }
+            let here = s.dom.trail.len()
+            s.dom.tighten(s.p, t.col, !t.up, to)
+            done += 1
+            if s.dom.propagate(s.p, s.rows) { continue }
+            // Only the other side is left for this one.
+            s.dom.undo_to(s.p, here)
+            retries = if retries == 0 { 0 } else { retries - 1 }
+            s.dom.tighten(s.p, t.col, t.up, if t.up { v.floor() } else { v.ceil() })
+            if retries == 0 || !s.dom.propagate(s.p, s.rows) {
+                ok = false
+                break
+            }
+        }
+        if !ok { break }
+        let first = list[0]
+        let v = s.lp.value(first.col.to_u64())
+        let status = s.solve_lp(3000)
+        if status == .Infeasible || status == .Cutoff {
+            // Go back to before the batch and take the best candidate the other way.
+            if retries == 0 { break }
+            retries -= 1
+            s.dom.undo_to(s.p, level)
+            s.dom.tighten(s.p, first.col, first.up, if first.up { v.floor() } else { v.ceil() })
+            if !s.dom.propagate(s.p, s.rows) { break }
+            status = s.solve_lp(3000)
+        }
+        if status != .Optimal { break }
+        level = s.dom.trail.len()
+        s.find_fracs()
+        if s.fracs.len() == 0 {
+            let point = s.lp_point()
+            if !s.offer(move point) {
+                let point = s.lp_point()
+                s.complete(point)
+            }
+            break
+        }
+        try_rounding(mut s)
+    }
+    s.heuristic_iterations += s.total_iterations - before
+    // Out of iterations: settle the rest without the LP.
+    if s.total_iterations >= allowed && s.best == INF { fix_and_propagate(mut s) }
+    s.dom.undo_to(s.p, mark)
+    s.sync()
+    s.lp.restore(shot)
+    s.fracs = move fracs
+}
+
+/// Searches a small problem in which many integers are fixed: those the LP has made whole, or with
+/// `near_best`, those on which the LP agrees with the best solution. Fixes fewer of them the next
+/// time if the search ends early, and more if it does not. Returns whether it ended.
+priv fn neighbourhood(mut s: Solver, near_best: bool) -> bool {
+    let list: Vec<(f64, u32, f64)> = []
+    let ints: u64 = 0
+    let fixed: u64 = 0
+    for j in 0..s.p.col_count() {
+        if !s.p.integer[j] { continue }
+        ints += 1
+        if s.dom.lower[j] == s.dom.upper[j] {
+            fixed += 1
+            continue
+        }
+        let v = s.lp.value(j)
+        let r = v.round()
+        if (v - r).abs() > INT_TOL || r < s.dom.lower[j] || r > s.dom.upper[j] { continue }
+        if near_best && (s.best_x[j] - r).abs() > 0.5 { continue }
+        list.push((s.lp.reduced_cost(j).abs(), j.to_u32(), r))
+    }
+    // The LP is surest about columns with a large reduced cost.
+    list.sort_by { (a: (f64, u32, f64), b: (f64, u32, f64)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let count = (list.len().to_f64() * s.fix_share).ceil().to_u64()
+    if (fixed + count) * 10 < ints * 3 { return false }
+    let sub = s.narrowed()
+    for k in 0..count {
+        let j = list[k].1.to_u64()
+        sub.lower[j] = list[k].2
+        sub.upper[j] = list[k].2
+    }
+    let room = if s.best < INF && s.step == 0.0 { 0.01 * std.f64.max(s.best - s.root_bound, 0.0) } else { 0.0 }
+    // A look around may cost as much as what came before it.
+    let limit = std.num.min(2000 + s.total_iterations / 2, s.o.iteration_limit - std.num.min(s.total_iterations, s.o.iteration_limit))
+    let o = Options { deadline: s.o.deadline, node_limit: 500, iteration_limit: limit, rel_gap: s.o.rel_gap, abs_gap: s.o.abs_gap, cutoff: s.cutoff() - room, cuts: true, heuristics: true, depth: s.o.depth + 1 }
+    let r = solve(sub, [], o)
+    s.total_iterations += r.iterations
+    s.heuristic_iterations += r.iterations
+    let ended = r.status == .Optimal || r.status == .Infeasible
+    if ended { s.fix_share *= 0.8 } else if r.x.len() == 0 { s.fix_share = std.f64.min(1.1 * s.fix_share, 1.0) }
+    if r.x.len() > 0 {
+        let Outcome { x, .. } = move r
+        let _ = s.offer(move x)
+    }
+    ended
+}

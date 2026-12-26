@@ -1,0 +1,173 @@
+/// Zero-half cuts: rows whose sum has only even coefficients and an odd right-hand side.
+///
+/// Half of such a sum has whole coefficients, so its right-hand side can be rounded down. Finding
+/// the rows is linear algebra modulo two. Columns at a bound do not count, as shifting removes them.
+namespace linsolve.mip
+
+/// A sum of LP rows modulo two.
+priv struct Parity {
+    /// Columns with an odd coefficient that are away from their bounds, in order.
+    pub cols: Vec<u32>
+    pub odd: bool
+    /// How much room the rows leave together; a cut needs less than one.
+    pub slack: f64
+    /// The LP rows in the sum, in order.
+    pub from: Vec<u32>
+}
+
+/// Sums after which to stop looking.
+priv const ENOUGH: u64 = 100
+
+/// The least violation, doubled, that is worth a cut.
+priv const LEAST: f64 = 0.02
+
+/// Looks for sums of whole rows that give a violated zero-half cut.
+priv fn separate_parity(mut s: Solver, mut sep: Separator) {
+    let n = sep.n
+    // How far each column is from the bound that `shift_items` will use.
+    let far: Vec<f64> = Vec.filled(n, 0.0)
+    let odd_base: Vec<bool> = Vec.filled(n, false)
+    for j in 0..n {
+        if !s.p.integer[j] { continue }
+        let lo = s.root_lower[j]
+        let hi = s.root_upper[j]
+        let at_lower = lo == hi || sep.x[j] - lo <= hi - sep.x[j]
+        far[j] = std.f64.max(if at_lower { sep.x[j] - lo } else { hi - sep.x[j] }, 0.0)
+        let bound = if at_lower { lo } else { hi }
+        odd_base[j] = !bound.is_infinite() && is_odd(bound)
+    }
+
+    let rows: Vec<Parity> = []
+    let side: Vec<f64> = Vec.filled(sep.rows.len(), 0.5)
+    for i in 0..sep.rows.len() {
+        if !sep.row_integral[i] { continue }
+        let act: f64 = 0.0
+        for k in sep.rows.start[i]..sep.rows.start[i + 1] { act += sep.rows.value[k] * sep.x[sep.rows.index[k].to_u64()] }
+        let above = sep.row_upper[i] - act
+        let below = act - sep.row_lower[i]
+        let slack = std.f64.max(std.f64.min(above, below), 0.0)
+        if slack > 1.0 - LEAST { continue }
+        let rhs = if above <= below { sep.row_upper[i] } else { sep.row_lower[i] }
+        if above > below { side[i] = -0.5 }
+        let r = Parity { cols: [], odd: is_odd(rhs), slack, from: [i.to_u32()] }
+        for k in sep.rows.start[i]..sep.rows.start[i + 1] {
+            if !is_odd(sep.rows.value[k]) { continue }
+            let j = sep.rows.index[k].to_u64()
+            if odd_base[j] { r.odd = !r.odd }
+            if far[j] > 1e-6 { r.cols.push(j.to_u32()) }
+        }
+        r.cols.sort()
+        rows.push(move r)
+    }
+
+    // Sums of short rows are the best cuts, so those rows go first on their own.
+    let found: Vec<Vec<u32>> = []
+    let size: u64 = 0
+    for longest in [4u64, 12, 48, std.u64.MAX] {
+        let short: Vec<Parity> = []
+        for r in rows { if r.cols.len() <= longest { short.push(r.clone()) } }
+        if short.len() == size { continue }
+        size = short.len()
+        cancel(mut short, far, 100_000 + 5 * sep.rows.nonzeros(), mut found)
+        if found.len() >= ENOUGH { break }
+    }
+    let mult: Vec<(u32, f64)> = []
+    for from in found {
+        mult.clear()
+        for i in from { mult.push((i, side[i.to_u64()])) }
+        aggregate(s, mut sep, mult)
+    }
+}
+
+/// Cancels one column after the other by adding rows, and collects the sums that give a cut.
+priv fn cancel(mut rows: Vec<Parity>, far: Vec<f64>, allowed: u64, mut found: Vec<Vec<u32>>) {
+    let n = far.len()
+    // Rows of each column; some may have lost it since.
+    let where: Vec<Vec<u32>> = [[] for _ in 0..n]
+    for q in 0..rows.len() { for c in rows[q].cols { where[c.to_u64()].push(q.to_u32()) } }
+    for r in rows { if gives_cut(r, far) { add_new(mut found, r.from) } }
+    // Columns in few rows make the shortest sums.
+    let order: Vec<(u64, u32)> = []
+    for j in 0..n { if where[j].len() > 0 { order.push((where[j].len(), j.to_u32())) } }
+    order.sort()
+    let work: u64 = 0
+    let done: Vec<bool> = Vec.filled(rows.len(), false)
+    for e in order {
+        if work > allowed || found.len() >= ENOUGH { return }
+        let j = e.1.to_u64()
+        let holders: Vec<u32> = []
+        for q in where[j] { if !done[q.to_u64()] && holds(rows[q.to_u64()].cols, e.1) && !holders.contains(q) { holders.push(q) } }
+        where[j] = []
+        if holders.len() == 0 { continue }
+        // The row with the least room does the cancelling.
+        let pivot = holders[0].to_u64()
+        for q in holders {
+            let a = q.to_u64()
+            if rows[a].slack < rows[pivot].slack - 1e-6 || (rows[a].slack <= rows[pivot].slack + 1e-6 && rows[a].cols.len() < rows[pivot].cols.len()) { pivot = a }
+        }
+        done[pivot] = true
+        for q in holders {
+            let a = q.to_u64()
+            if a == pivot { continue }
+            let slack = rows[a].slack + rows[pivot].slack
+            work += rows[a].cols.len() + rows[pivot].cols.len() + 1
+            if slack > 1.0 - LEAST {
+                done[a] = true
+                continue
+            }
+            let sum = Parity { cols: either(rows[a].cols, rows[pivot].cols), odd: rows[a].odd != rows[pivot].odd, slack, from: either(rows[a].from, rows[pivot].from) }
+            for c in rows[pivot].cols { if c != e.1 { where[c.to_u64()].push(q) } }
+            if gives_cut(sum, far) { add_new(mut found, sum.from) }
+            rows[a] = move sum
+        }
+    }
+}
+
+priv fn add_new(mut found: Vec<Vec<u32>>, from: Vec<u32>) {
+    for f in found { if f == from { return } }
+    found.push(from.clone())
+}
+
+@inline priv fn is_odd(v: f64) -> bool { (v * 0.5 - (v * 0.5).round()).abs() > 0.25 }
+
+/// Whether rounding half of the sum cuts off the point.
+priv fn gives_cut(r: Parity, far: Vec<f64>) -> bool {
+    if !r.odd || r.from.len() == 0 { return false }
+    let room = 1.0 - LEAST - r.slack
+    for c in r.cols {
+        room -= far[c.to_u64()]
+        if room < 0.0 { return false }
+    }
+    true
+}
+
+/// Whether the ordered list has `c`.
+priv fn holds(list: Vec<u32>, c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo < list.len() && list[lo] == c
+}
+
+/// What is in one of two ordered lists but not in both.
+priv fn either(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() || k < b.len() {
+        if k == b.len() || (i < a.len() && a[i] < b[k]) {
+            out.push(a[i])
+            i += 1
+        } else if i == a.len() || b[k] < a[i] {
+            out.push(b[k])
+            k += 1
+        } else {
+            i += 1
+            k += 1
+        }
+    }
+    out
+}

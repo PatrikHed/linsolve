@@ -1,0 +1,107 @@
+/// Sparse storage shared by the LP and MIP solvers.
+namespace linsolve.lp
+
+/// Marks "no index" in `u32` index arrays.
+pub const NONE: u32 = 4_294_967_295
+
+/// Compressed sparse vectors: vector `j` is `index[start[j]..start[j + 1]]` with its `value`s.
+/// Holds a matrix by columns or by rows, whichever the owner says.
+pub struct Sparse {
+    pub start: Vec<u64>
+    pub index: Vec<u32>
+    pub value: Vec<f64>
+}
+
+/// An empty matrix that `push` and `finish_vector` fill one vector at a time.
+pub fn Sparse.new() -> Sparse {
+    Sparse { start: [0], index: [], value: [] }
+}
+
+/// The number of stored vectors.
+pub fn Sparse.len(a: Sparse) -> u64 { a.start.len() - 1 }
+
+/// The number of stored entries.
+pub fn Sparse.nonzeros(a: Sparse) -> u64 { a.index.len() }
+
+/// Adds an entry to the vector being built.
+pub fn Sparse.push(mut a: Sparse, i: u32, v: f64) {
+    a.index.push(i)
+    a.value.push(v)
+}
+
+/// Ends the vector being built.
+pub fn Sparse.finish_vector(mut a: Sparse) {
+    let end = a.index.len()
+    a.start.push(end)
+}
+
+/// The same matrix stored the other way round; `other` is the length of the stored vectors.
+pub fn Sparse.transpose(a: Sparse, other: u64) -> Sparse {
+    let nnz = a.index.len()
+    let start: Vec<u64> = Vec.filled(other + 1, 0)
+    for i in a.index { start[i.to_u64() + 1] += 1 }
+    for i in 0..other { start[i + 1] += start[i] }
+    let at: Vec<u64> = start.clone()
+    let index: Vec<u32> = Vec.filled(nnz, 0)
+    let value: Vec<f64> = Vec.filled(nnz, 0.0)
+    for j in 0..a.len() {
+        for k in a.start[j]..a.start[j + 1] {
+            let i = a.index[k].to_u64()
+            let p = at[i]
+            at[i] = p + 1
+            index[p] = j.to_u32()
+            value[p] = a.value[k]
+        }
+    }
+    Sparse { start: move start, index: move index, value: move value }
+}
+
+/// A dense vector plus a list of the places that may be nonzero.
+pub struct SVec {
+    pub val: Vec<f64>
+    pub idx: Vec<u32>
+    /// Whether `idx` covers every nonzero. A dense pass clears it.
+    pub packed: bool
+}
+
+pub fn SVec.new(n: u64) -> SVec {
+    SVec { val: Vec.filled(n, 0.0), idx: [], packed: true }
+}
+
+/// Zeroes the vector, touching only the listed places when it can.
+pub fn SVec.clear(mut x: SVec) {
+    if x.packed && x.idx.len() * 4 < x.val.len() {
+        for i in x.idx { x.val[i.to_u64()] = 0.0 }
+    } else {
+        for v in mut x.val { v = 0.0 }
+    }
+    x.idx.clear()
+    x.packed = true
+}
+
+/// Adds `v` at `i`, keeping the index list complete.
+pub fn SVec.add(mut x: SVec, i: u32, v: f64) {
+    let at = i.to_u64()
+    let old = x.val[at]
+    if old == 0.0 { x.idx.push(i) }
+    let sum = old + v
+    x.val[at] = if sum == 0.0 { 1e-100 } else { sum }
+}
+
+/// Rebuilds the index list by a scan and drops values below `drop`.
+pub fn SVec.repack(mut x: SVec, drop: f64) {
+    x.idx.clear()
+    for k in 0..x.val.len() {
+        let v = x.val[k]
+        if v != 0.0 {
+            if v.abs() > drop { x.idx.push(k.to_u32()) } else { x.val[k] = 0.0 }
+        }
+    }
+    x.packed = true
+}
+
+/// The share of places that may be nonzero, from 0 to 1.
+pub fn SVec.density(x: SVec) -> f64 {
+    if x.val.len() == 0 { return 0.0 }
+    if x.packed { x.idx.len().to_f64() / x.val.len().to_f64() } else { 1.0 }
+}

@@ -1,0 +1,265 @@
+/// Models: define variables, constraints and an objective, then `solve`.
+namespace linsolve
+
+/// No bound: `upper: linsolve.INF`.
+pub const INF: f64 = std.f64.INFINITY
+
+@derive(Copy, Eq, Show) pub enum Kind {
+    Continuous
+    Integer
+    /// Integer with bounds 0 and 1.
+    Binary
+}
+
+/// Options for a new variable. By default it is continuous and at least zero.
+@derive(Copy) pub struct VarOptions {
+    pub lower: f64 = 0.0
+    pub upper: f64 = std.f64.INFINITY
+    pub kind: Kind = .Continuous
+}
+
+/// A constraint of one `Model`.
+@derive(Copy, Eq, Hash, Show) pub struct Row { pub index: u32 }
+
+@derive(Copy, Eq, Show) pub enum Sense { Minimize, Maximize }
+
+/// A linear or mixed-integer model.
+///
+/// ```
+/// let m = linsolve.Model.new("bakery")
+/// let bread = m.var("bread", upper: 40.0)
+/// let cake = m.integer("cake")
+/// m.constrain("oven", bread.plus(cake.times(3.0)).le(60.0))
+/// m.maximize(bread.times(2.0).plus(cake.times(7.0)))
+/// let s = m.solve()
+/// ```
+pub struct Model {
+    pub name: str
+    pub var_names: Vec<str>
+    pub lower: Vec<f64>
+    pub upper: Vec<f64>
+    pub integer: Vec<bool>
+    pub cost: Vec<f64>
+    pub offset: f64
+    pub sense: Sense
+    pub row_names: Vec<str>
+    /// The constraints by row; a variable appears at most once in each.
+    pub rows: lp.Sparse
+    pub row_lower: Vec<f64>
+    pub row_upper: Vec<f64>
+    /// A starting point for integer models, `NaN` where unknown.
+    pub start: Vec<f64>
+    /// Scratch: where each variable sits in the row being built.
+    priv seen: Vec<u64>
+}
+
+pub fn Model.new(name: str) -> Model {
+    Model {
+        name: name.clone()
+        var_names: []
+        lower: []
+        upper: []
+        integer: []
+        cost: []
+        offset: 0.0
+        sense: .Minimize
+        row_names: []
+        rows: lp.Sparse.new()
+        row_lower: []
+        row_upper: []
+        start: []
+        seen: []
+    }
+}
+
+pub fn Model.var_count(m: Model) -> u64 { m.lower.len() }
+pub fn Model.row_count(m: Model) -> u64 { m.row_lower.len() }
+
+// ---------------------------------------------------------------------------
+// Variables
+// ---------------------------------------------------------------------------
+
+/// Adds a variable: `m.var("x")`, `m.var("x", upper: 4.0)`, `m.var("n", kind: .Integer)`.
+pub fn Model.var(mut m: Model, name: str, o: VarOptions = .{}) -> Var {
+    let index = m.lower.len().to_u32()
+    m.var_names.push(name.clone())
+    m.lower.push(if o.kind == .Binary { std.f64.max(o.lower, 0.0) } else { o.lower })
+    m.upper.push(if o.kind == .Binary { std.f64.min(o.upper, 1.0) } else { o.upper })
+    m.integer.push(o.kind != .Continuous)
+    m.cost.push(0.0)
+    m.seen.push(0)
+    Var { index }
+}
+
+/// Adds a variable that is 0 or 1.
+pub fn Model.binary(mut m: Model, name: str) -> Var { m.var(name, kind: .Binary) }
+
+/// Adds a whole-number variable, at least zero unless `o` says otherwise.
+pub fn Model.integer(mut m: Model, name: str, o: VarOptions = .{}) -> Var {
+    m.var(name, .{ kind: .Integer, ..o })
+}
+
+/// Adds `n` variables `name[0]`, `name[1]`, ...: `let x = m.vars("x", n)`, then `x[i]`.
+pub fn Model.vars(mut m: Model, name: str, n: u64, o: VarOptions = .{}) -> Vec<Var> {
+    let out: Vec<Var> = Vec.with_capacity(n)
+    for i in 0..n { out.push(m.var("${name}[$i]", o)) }
+    out
+}
+
+/// Adds a table of variables: `let ship = m.vars2("ship", plants, markets)`, then `ship[i][j]`.
+pub fn Model.vars2(mut m: Model, name: str, n1: u64, n2: u64, o: VarOptions = .{}) -> Vec<Vec<Var>> {
+    let out: Vec<Vec<Var>> = Vec.with_capacity(n1)
+    for i in 0..n1 {
+        let line: Vec<Var> = Vec.with_capacity(n2)
+        for j in 0..n2 { line.push(m.var("${name}[$i,$j]", o)) }
+        out.push(move line)
+    }
+    out
+}
+
+/// Adds variables with three indices, read as `x[i][j][k]`.
+pub fn Model.vars3(mut m: Model, name: str, n1: u64, n2: u64, n3: u64, o: VarOptions = .{}) -> Vec<Vec<Vec<Var>>> {
+    let out: Vec<Vec<Vec<Var>>> = Vec.with_capacity(n1)
+    for i in 0..n1 {
+        let table: Vec<Vec<Var>> = Vec.with_capacity(n2)
+        for j in 0..n2 {
+            let line: Vec<Var> = Vec.with_capacity(n3)
+            for k in 0..n3 { line.push(m.var("${name}[$i,$j,$k]", o)) }
+            table.push(move line)
+        }
+        out.push(move table)
+    }
+    out
+}
+
+/// Variables looked up by your own keys: strings, numbers, tuples or structs.
+pub struct VarMap<K> {
+    pub vars: Vec<Var>
+    pub index: Map<K, u32>
+}
+
+/// Adds one variable for each key: `let buy = m.vars_by("buy", ["oats", "milk"])`, then
+/// `buy.at("oats")`.
+pub fn Model.vars_by<K: Eq + Hash + Show + Clone>(mut m: Model, name: str, keys: [K], o: VarOptions = .{}) -> VarMap<K> {
+    let out: VarMap<K> = VarMap { vars: Vec.with_capacity(keys.len()), index: Map.new() }
+    for k in keys {
+        out.index.insert(k.clone(), out.vars.len().to_u32())
+        out.vars.push(m.var("${name}[$k]", o))
+    }
+    out
+}
+
+/// The variable of `key`. Traps when there is none; `find` returns an `Option`.
+pub fn VarMap.at<K: Eq + Hash>(v: VarMap<K>, key: K) -> Var {
+    v.vars[(v.index.lookup(key) ?? lp.NONE).to_u64()]
+}
+
+/// The variable of `key`, if there is one.
+pub fn VarMap.find<K: Eq + Hash>(v: VarMap<K>, key: K) -> Option<Var> {
+    let .Some(i) = v.index.lookup(key) else { return .None }
+    .Some(v.vars[i.to_u64()])
+}
+
+/// Changes a variable's bounds.
+pub fn Model.set_bounds(mut m: Model, x: Var, lower: f64, upper: f64) {
+    m.lower[x.index.to_u64()] = lower
+    m.upper[x.index.to_u64()] = upper
+}
+
+/// Fixes a variable to one value.
+pub fn Model.fix(mut m: Model, x: Var, value: f64) { m.set_bounds(x, value, value) }
+
+/// Suggests a value for the solver to start from. Unset integer variables are filled in if possible.
+pub fn Model.set_start(mut m: Model, x: Var, value: f64) {
+    while m.start.len() < m.lower.len() { m.start.push(std.f64.NAN) }
+    m.start[x.index.to_u64()] = value
+}
+
+// ---------------------------------------------------------------------------
+// Constraints
+// ---------------------------------------------------------------------------
+
+/// Adds a constraint: `m.constrain("cap", linsolve.sum(x).le(10.0))`.
+pub fn Model.constrain(mut m: Model, name: str, c: Constraint) -> Row {
+    let from = m.rows.index.len()
+    // Merge repeated variables. `seen` holds the place in the row plus one.
+    for t in c.expr.terms {
+        let j = t.x.index.to_u64()
+        let at = m.seen[j]
+        if at > from {
+            m.rows.value[at - 1] += t.coef
+        } else {
+            m.rows.push(t.x.index, t.coef)
+            m.seen[j] = m.rows.index.len()
+        }
+    }
+    let to = from
+    for k in from..m.rows.index.len() {
+        let j = m.rows.index[k]
+        let v = m.rows.value[k]
+        m.seen[j.to_u64()] = 0
+        if v != 0.0 {
+            m.rows.index[to] = j
+            m.rows.value[to] = v
+            to += 1
+        }
+    }
+    m.rows.index.truncate(to)
+    m.rows.value.truncate(to)
+    m.rows.finish_vector()
+    m.row_names.push(name.clone())
+    m.row_lower.push(c.lower - c.expr.constant)
+    m.row_upper.push(c.upper - c.expr.constant)
+    Row { index: (m.row_lower.len() - 1).to_u32() }
+}
+
+/// Adds many constraints named `name[0]`, `name[1]`, ...:
+/// `m.constrain_all("limit", [x[i].le_expr(y[i]) for i in 0..n])`.
+pub fn Model.constrain_all(mut m: Model, name: str, list: [Constraint]) -> Vec<Row> {
+    let out: Vec<Row> = Vec.with_capacity(list.len())
+    for i in 0..list.len() { out.push(m.constrain("${name}[$i]", list[i])) }
+    out
+}
+
+/// Changes the bounds of a constraint, as in `lower <= row <= upper`.
+pub fn Model.set_row_bounds(mut m: Model, r: Row, lower: f64, upper: f64) {
+    m.row_lower[r.index.to_u64()] = lower
+    m.row_upper[r.index.to_u64()] = upper
+}
+
+/// Turns a constraint off.
+pub fn Model.drop_row(mut m: Model, r: Row) { m.set_row_bounds(r, -INF, INF) }
+
+// ---------------------------------------------------------------------------
+// Objective
+// ---------------------------------------------------------------------------
+
+/// Sets the objective, to be made as small as possible.
+pub fn Model.minimize<T: Linear>(mut m: Model, v: T) { set_objective(mut m, expr(v), .Minimize) }
+
+/// Sets the objective, to be made as large as possible.
+pub fn Model.maximize<T: Linear>(mut m: Model, v: T) { set_objective(mut m, expr(v), .Maximize) }
+
+priv fn set_objective(mut m: Model, e: Expr, sense: Sense) {
+    for c in mut m.cost { c = 0.0 }
+    for t in e.terms { m.cost[t.x.index.to_u64()] += t.coef }
+    m.offset = e.constant
+    m.sense = sense
+}
+
+/// The model as matrices, always a minimisation.
+pub fn Model.to_problem(m: Model) -> lp.Problem {
+    let flip: f64 = if m.sense == .Maximize { -1.0 } else { 1.0 }
+    let lower = m.lower.clone()
+    let upper = m.upper.clone()
+    lp.Problem {
+        cols: m.rows.transpose(m.lower.len())
+        cost: [c * flip for c in m.cost]
+        lower: move lower
+        upper: move upper
+        integer: m.integer.clone()
+        row_lower: m.row_lower.clone()
+        row_upper: m.row_upper.clone()
+        offset: m.offset * flip
+    }
+}

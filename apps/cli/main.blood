@@ -1,0 +1,87 @@
+/// Solves an MPS file from the command line.
+namespace linsolve_cli
+
+priv const USAGE: str = "usage: linsolve MODEL.mps [options]
+
+  --time SECONDS   stop after this long and report the best solution so far
+  --gap FRACTION   stop when proved to be this close to the best (default 0.0001)
+  --serial         use one thread
+  --quiet          leave out the values of the variables
+  --lp             print the model in LP format instead of solving it
+  --help           print this text
+"
+
+priv struct Request {
+    pub file: str
+    pub options: linsolve.Options
+    pub serial: bool
+    pub quiet: bool
+    pub show: bool
+}
+
+priv struct Usage { pub reason: str }
+
+priv fn parse(args: [str]) -> Request fails { Usage } {
+    let r = Request { file: "", options: .{}, serial: false, quiet: false, show: false }
+    let k: u64 = 0
+    while k < args.len() {
+        let a: view str = args[k]
+        k += 1
+        if a == "--serial" { r.serial = true } else if a == "--quiet" { r.quiet = true } else if a == "--lp" { r.show = true } else if a == "--time" || a == "--gap" {
+            let v = if k < args.len() { std.num.parse_f64(args[k]) ?? -1.0 } else { -1.0 }
+            if !(v >= 0.0) { fail Usage { reason: "$a needs a number" } }
+            k += 1
+            if a == "--time" { r.options.time_limit = v } else { r.options.gap = v }
+        } else if a.starts_with("-") { fail Usage { reason: "unknown option $a" } } else if r.file.is_empty() { r.file = a.to_owned() } else { fail Usage { reason: "one model at a time" } }
+    }
+    if r.file.is_empty() { fail Usage { reason: "no model given" } }
+    r
+}
+
+priv fn report(s: linsolve.Solution, m: linsolve.Model, quiet: bool) -> str {
+    let out = "status      ${s.status.label()}\n"
+    if s.has_solution() { out.push("objective   ${s.objective}\n") }
+    if m.integer.contains(true) && !s.bound.is_infinite() {
+        out.push("bound       ${s.bound}\n")
+        if s.has_solution() { out.push("gap         ${(s.gap() * 1e6).round() / 1e4}%\n") }
+        out.push("nodes       ${s.nodes}\n")
+    }
+    out.push("iterations  ${s.iterations}\nseconds     ${(s.seconds * 1000.0).round() / 1000.0}\n")
+    if s.has_solution() && !quiet {
+        out.push("\n")
+        out.push(s.table(m))
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            if args.contains("--help") {
+                std.sys.Stdio.write_out(USAGE)?
+                return 0
+            }
+            let r = parse(args)?
+            let m = linsolve.read_mps(std.sys.Fs.read(r.file)?)?
+            if r.show { std.sys.Stdio.write_out(m.to_lp())? } else {
+                let s = if r.serial { m.solve(r.options) } else { m.solve_parallel(r.options) }
+                std.sys.Stdio.write_out(report(s, m, r.quiet))?
+            }
+            0
+        } catch {
+            Usage { reason } => {
+                std.sys.Stdio.eprintln("$reason\n\n$USAGE")
+                2
+            }
+            linsolve.ParseError { line, reason } => {
+                std.sys.Stdio.eprintln("line $line: $reason")
+                1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                1
+            }
+        }
+    }
+}

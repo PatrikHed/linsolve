@@ -1,0 +1,214 @@
+/// Column bounds during the search, with activity-based propagation and an undo trail.
+namespace linsolve.mip
+
+pub const INF: f64 = std.f64.INFINITY
+/// How far an integer may be from whole.
+pub const INT_TOL: f64 = 1e-6
+/// How far a row or bound may be violated.
+pub const FEAS_TOL: f64 = 1e-6
+
+@derive(Copy) pub struct Change {
+    pub col: u32
+    pub is_upper: bool
+    pub value: f64
+}
+
+pub struct Domain {
+    pub lower: Vec<f64>
+    pub upper: Vec<f64>
+    /// Smallest and largest activity of each row, without the infinite parts counted beside them.
+    pub min_act: Vec<f64>
+    pub max_act: Vec<f64>
+    pub min_inf: Vec<u32>
+    pub max_inf: Vec<u32>
+    pub queue: Vec<u32>
+    pub queued: Vec<bool>
+    /// Old bounds, newest last.
+    pub trail: Vec<Change>
+    pub failed: bool
+    /// Columns whose bounds the LP has not seen yet.
+    pub touched: Vec<u32>
+    pub is_touched: Vec<bool>
+}
+
+pub fn Domain.new(p: linsolve.lp.Problem) -> Domain {
+    let n = p.col_count()
+    let m = p.row_count()
+    let d = Domain {
+        lower: p.lower.clone()
+        upper: p.upper.clone()
+        min_act: Vec.filled(m, 0.0)
+        max_act: Vec.filled(m, 0.0)
+        min_inf: Vec.filled(m, 0)
+        max_inf: Vec.filled(m, 0)
+        queue: []
+        queued: Vec.filled(m, false)
+        trail: []
+        failed: false
+        touched: []
+        is_touched: Vec.filled(n, false)
+    }
+    d.recount(p)
+    d
+}
+
+/// Recomputes every row's activity range, which also clears rounding drift.
+pub fn Domain.recount(mut d: Domain, p: linsolve.lp.Problem) {
+    for i in 0..d.min_act.len() {
+        d.min_act[i] = 0.0
+        d.max_act[i] = 0.0
+        d.min_inf[i] = 0
+        d.max_inf[i] = 0
+    }
+    for j in 0..p.col_count() {
+        let lo = d.lower[j]
+        let hi = d.upper[j]
+        for k in p.cols.start[j]..p.cols.start[j + 1] {
+            let i = p.cols.index[k].to_u64()
+            let a = p.cols.value[k]
+            let small = if a > 0.0 { lo } else { hi }
+            let large = if a > 0.0 { hi } else { lo }
+            if small.is_infinite() { d.min_inf[i] += 1 } else { d.min_act[i] += a * small }
+            if large.is_infinite() { d.max_inf[i] += 1 } else { d.max_act[i] += a * large }
+        }
+    }
+}
+
+priv fn write_bound(mut d: Domain, p: linsolve.lp.Problem, col: u32, is_upper: bool, value: f64, wake: bool) {
+    let j = col.to_u64()
+    let old = if is_upper { d.upper[j] } else { d.lower[j] }
+    if is_upper { d.upper[j] = value } else { d.lower[j] = value }
+    if !d.is_touched[j] {
+        d.is_touched[j] = true
+        d.touched.push(col)
+    }
+    for k in p.cols.start[j]..p.cols.start[j + 1] {
+        let i = p.cols.index[k].to_u64()
+        let a = p.cols.value[k]
+        if (a > 0.0) == is_upper {
+            if old.is_infinite() { d.max_inf[i] -= 1 } else { d.max_act[i] -= a * old }
+            if value.is_infinite() { d.max_inf[i] += 1 } else { d.max_act[i] += a * value }
+        } else {
+            if old.is_infinite() { d.min_inf[i] -= 1 } else { d.min_act[i] -= a * old }
+            if value.is_infinite() { d.min_inf[i] += 1 } else { d.min_act[i] += a * value }
+        }
+        if wake && !d.queued[i] {
+            d.queued[i] = true
+            d.queue.push(i.to_u32())
+        }
+    }
+}
+
+/// Tightens one bound. Does nothing when the bound is already as tight.
+pub fn Domain.tighten(mut d: Domain, p: linsolve.lp.Problem, col: u32, is_upper: bool, value: f64) {
+    let j = col.to_u64()
+    let v = value
+    if p.integer[j] { v = if is_upper { (v + INT_TOL).floor() } else { (v - INT_TOL).ceil() } }
+    let old = if is_upper { d.upper[j] } else { d.lower[j] }
+    if (is_upper && v >= old) || (!is_upper && v <= old) { return }
+    // Crossing by a hair is rounding, not infeasibility.
+    let other = if is_upper { d.lower[j] } else { d.upper[j] }
+    let over = if is_upper { other - v } else { v - other }
+    if over > 0.0 {
+        if over > FEAS_TOL { d.failed = true }
+        v = other
+        if v == old { return }
+    }
+    d.trail.push(Change { col, is_upper, value: old })
+    write_bound(mut d, p, col, is_upper, v, true)
+}
+
+/// Undoes every change after the first `mark` ones.
+pub fn Domain.undo_to(mut d: Domain, p: linsolve.lp.Problem, mark: u64) {
+    while d.trail.len() > mark {
+        let c = d.trail[d.trail.len() - 1]
+        d.trail.truncate(d.trail.len() - 1)
+        write_bound(mut d, p, c.col, c.is_upper, c.value, false)
+    }
+    for i in d.queue { d.queued[i.to_u64()] = false }
+    d.queue.clear()
+    d.failed = false
+}
+
+/// Tightens bounds until the rows have nothing more to say. Returns `false` when they conflict.
+pub fn Domain.propagate(mut d: Domain, p: linsolve.lp.Problem, rows: linsolve.lp.Sparse) -> bool {
+    let at: u64 = 0
+    let budget: u64 = 20 * rows.nonzeros() + 10_000
+    while at < d.queue.len() && !d.failed {
+        let i = d.queue[at].to_u64()
+        at += 1
+        d.queued[i] = false
+        let size = rows.start[i + 1] - rows.start[i]
+        if size > budget { continue }
+        budget -= size
+        propagate_row(mut d, p, rows, i)
+    }
+    for i in d.queue { d.queued[i.to_u64()] = false }
+    d.queue.clear()
+    !d.failed
+}
+
+/// Puts every row in the queue.
+pub fn Domain.wake_all(mut d: Domain) {
+    for i in 0..d.queued.len() {
+        if !d.queued[i] {
+            d.queued[i] = true
+            d.queue.push(i.to_u32())
+        }
+    }
+}
+
+priv fn propagate_row(mut d: Domain, p: linsolve.lp.Problem, rows: linsolve.lp.Sparse, i: u64) {
+    let lo = p.row_lower[i]
+    let hi = p.row_upper[i]
+    let from = rows.start[i]
+    let to = rows.start[i + 1]
+    if hi < INF && d.min_inf[i] <= 1 {
+        let slack = hi - d.min_act[i]
+        let tol = FEAS_TOL * std.f64.max(1.0, hi.abs())
+        if d.min_inf[i] == 0 && slack < -tol {
+            d.failed = true
+            return
+        }
+        for k in from..to {
+            let col = rows.index[k]
+            let a = rows.value[k]
+            push_bound(mut d, p, col, a, std.f64.max(slack, 0.0), d.min_inf[i] == 1)
+            if d.failed { return }
+        }
+    }
+    if lo > -INF && d.max_inf[i] <= 1 {
+        let slack = d.max_act[i] - lo
+        let tol = FEAS_TOL * std.f64.max(1.0, lo.abs())
+        if d.max_inf[i] == 0 && slack < -tol {
+            d.failed = true
+            return
+        }
+        for k in from..to {
+            let col = rows.index[k]
+            let a = -rows.value[k]
+            push_bound(mut d, p, col, a, std.f64.max(slack, 0.0), d.max_inf[i] == 1)
+            if d.failed { return }
+        }
+    }
+}
+
+/// One column's share of a row `a x + rest <= rhs` whose smallest activity leaves `slack`. With
+/// `open`, one column has an infinite share, and only that one can be tightened.
+@inline priv fn push_bound(mut d: Domain, p: linsolve.lp.Problem, col: u32, a: f64, slack: f64, open: bool) {
+    let j = col.to_u64()
+    let lo = d.lower[j]
+    let hi = d.upper[j]
+    let base = if a > 0.0 { lo } else { hi }
+    if open != base.is_infinite() { return }
+    if !open && a.abs() * (hi - lo) <= slack { return }
+    let v = if open { slack / a } else { base + slack / a }
+    if v.abs() > 1e9 { return }
+    if !p.integer[j] {
+        // Continuous bounds can creep forever; take only real progress, and leave some room.
+        let old = if a > 0.0 { hi } else { lo }
+        if !old.is_infinite() && (old - v).abs() < 0.05 * std.f64.max(hi - lo, 1e-3) { return }
+        v += if a > 0.0 { 1e-9 * std.f64.max(1.0, v.abs()) } else { -1e-9 * std.f64.max(1.0, v.abs()) }
+    }
+    d.tighten(p, col, a > 0.0, v)
+}

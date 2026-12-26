@@ -1,0 +1,36 @@
+/// The cheapest day of food that covers what a person needs. A linear model, with shadow prices.
+///
+/// Run it with `blood run examples.diet.main`.
+namespace examples.diet
+
+priv struct Food {
+    pub name: str
+    pub price: f64
+    /// Energy in kcal, protein in g and calcium in mg, per serving.
+    pub contents: [f64; 3]
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let foods: Vec<Food> = [
+        Food { name: "oats", price: 3.0, contents: [110.0, 4.0, 2.0] }
+        Food { name: "chicken", price: 24.0, contents: [205.0, 32.0, 12.0] }
+        Food { name: "eggs", price: 13.0, contents: [160.0, 13.0, 54.0] }
+        Food { name: "milk", price: 9.0, contents: [160.0, 8.0, 285.0] }
+        Food { name: "beans", price: 19.0, contents: [260.0, 14.0, 80.0] }
+    ]
+    let needed: Vec<(str, f64)> = [("energy", 2000.0), ("protein", 55.0), ("calcium", 800.0)]
+
+    let m = linsolve.Model.new("diet")
+    let buy = m.vars_by("buy", [f.name.clone() for f in foods], upper: 8.0)
+    let rows = [
+        m.constrain(needed[k].0, linsolve.sum([buy.at(f.name).times(f.contents[k]) for f in foods]).ge(needed[k].1))
+        for k in 0..needed.len()
+    ]
+    m.minimize(linsolve.sum([buy.at(f.name).times(f.price) for f in foods]))
+
+    let s = m.solve()
+    let out = "A day costs ${std.text.fmt_f64_fixed(s.objective, 2)}:\n\n"
+    out.push(s.table(m))
+    for k in 0..needed.len() { out.push("one more unit of ${needed[k].0} costs ${std.text.fmt_f64_fixed(s.dual(rows[k]), 4)}\n") }
+    std.sys.Stdio.write_out(out)?
+}

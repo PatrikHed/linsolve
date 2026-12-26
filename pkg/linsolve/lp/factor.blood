@@ -1,0 +1,1051 @@
+/// Sparse LU factors of a simplex basis.
+///
+/// `Factor.build` runs Markowitz elimination with threshold pivoting, after peeling off slack
+/// columns and singletons. `Factor.update` applies a Forrest-Tomlin update, so one factorisation
+/// serves many pivots. Solves switch to a depth-first search of the factors when the result is
+/// expected to be very sparse.
+///
+/// Every basic variable is known by its `slot`: the row its column pivots on.
+namespace linsolve.lp
+
+/// Values below this are treated as cancelled.
+priv const DROP: f64 = 1e-14
+/// Smallest pivot the elimination accepts.
+priv const MIN_PIVOT: f64 = 1e-10
+/// Above this share of nonzeros a solve does not use the depth-first search.
+priv const HYPER_LIMIT: f64 = 0.08
+
+pub struct Factor {
+    pub m: u64
+    // L: the column of slot `r` is l_index[lc_start[r]..lc_end[r]]; the rows hold the transpose.
+    pub lc_start: Vec<u64>
+    pub lc_end: Vec<u64>
+    pub l_index: Vec<u32>
+    pub l_value: Vec<f64>
+    pub lr_start: Vec<u64>
+    pub lr_end: Vec<u64>
+    pub lr_index: Vec<u32>
+    pub lr_value: Vec<f64>
+    pub l_cols: Vec<u32>
+    pub l_rows: Vec<u32>
+    // R: one row eta for each update.
+    pub r_slot: Vec<u32>
+    pub r_start: Vec<u64>
+    pub r_index: Vec<u32>
+    pub r_value: Vec<f64>
+    // U: by columns and by rows, both by slot, without the pivots.
+    pub pivot: Vec<f64>
+    pub uc_start: Vec<u64>
+    pub uc_end: Vec<u64>
+    pub uc_index: Vec<u32>
+    pub uc_value: Vec<f64>
+    pub ur_start: Vec<u64>
+    pub ur_end: Vec<u64>
+    pub ur_cap: Vec<u64>
+    pub ur_index: Vec<u32>
+    pub ur_value: Vec<f64>
+    /// Slots in pivot order; `NONE` where an update moved the slot to the end.
+    pub order: Vec<u32>
+    pub place: Vec<u64>
+    // What the next update needs, saved by `ftran` and `btran`.
+    pub spike_idx: Vec<u32>
+    pub spike_val: Vec<f64>
+    pub row_idx: Vec<u32>
+    pub row_val: Vec<f64>
+    // Depth-first search scratch.
+    pub mark: Vec<bool>
+    pub stack: Vec<u32>
+    pub stack_at: Vec<u64>
+    pub post: Vec<u32>
+    pub work: Vec<f64>
+    /// Counts calls of `build`; L stays the same between them.
+    pub build_id: u64
+    /// Updates since the last `build`.
+    pub updates: u64
+    /// Entries in L and U right after the last `build`.
+    pub base_fill: u64
+    /// Basic variables the last `build` replaced by slacks because the basis was singular.
+    pub dropped: Vec<u32>
+}
+
+pub fn Factor.new(m: u64) -> Factor {
+    Factor {
+        m
+        lc_start: Vec.filled(m, 0)
+        lc_end: Vec.filled(m, 0)
+        l_index: []
+        l_value: []
+        lr_start: Vec.filled(m, 0)
+        lr_end: Vec.filled(m, 0)
+        lr_index: []
+        lr_value: []
+        l_cols: []
+        l_rows: []
+        r_slot: []
+        r_start: [0]
+        r_index: []
+        r_value: []
+        pivot: Vec.filled(m, 1.0)
+        uc_start: Vec.filled(m, 0)
+        uc_end: Vec.filled(m, 0)
+        uc_index: []
+        uc_value: []
+        ur_start: Vec.filled(m, 0)
+        ur_end: Vec.filled(m, 0)
+        ur_cap: Vec.filled(m, 0)
+        ur_index: []
+        ur_value: []
+        order: []
+        place: Vec.filled(m, 0)
+        spike_idx: []
+        spike_val: []
+        row_idx: []
+        row_val: []
+        mark: Vec.filled(m, false)
+        stack: []
+        stack_at: []
+        post: []
+        work: Vec.filled(m, 0.0)
+        build_id: 0
+        updates: 0
+        base_fill: 0
+        dropped: []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Building
+// ---------------------------------------------------------------------------
+
+/// Doubly linked lists of rows or columns, one for each active count.
+priv struct Counts {
+    pub first: Vec<u32>
+    pub next: Vec<u32>
+    pub prev: Vec<u32>
+    pub at: Vec<u32>
+}
+
+priv fn counts_new(m: u64) -> Counts {
+    Counts { first: Vec.filled(m + 1, NONE), next: Vec.filled(m, NONE), prev: Vec.filled(m, NONE), at: Vec.filled(m, NONE) }
+}
+
+priv fn counts_unlink(mut c: Counts, i: u32) {
+    let k = i.to_u64()
+    let at = c.at[k]
+    if at == NONE { return }
+    let p = c.prev[k]
+    let n = c.next[k]
+    if p == NONE { c.first[at.to_u64()] = n } else { c.next[p.to_u64()] = n }
+    if n != NONE { c.prev[n.to_u64()] = p }
+    c.at[k] = NONE
+}
+
+priv fn counts_link(mut c: Counts, i: u32, count: u64) {
+    let k = i.to_u64()
+    let head = c.first[count]
+    c.first[count] = i
+    c.next[k] = head
+    c.prev[k] = NONE
+    if head != NONE { c.prev[head.to_u64()] = i }
+    c.at[k] = count.to_u32()
+}
+
+/// What elimination has decided so far. Columns are known by their place in the old `head`.
+priv struct Build {
+    pub slot_of: Vec<u32>
+    pub row_done: Vec<bool>
+    pub order: Vec<u32>
+    pub pivot: Vec<f64>
+    // U entries as triples: row, column, value.
+    pub u_row: Vec<u32>
+    pub u_col: Vec<u32>
+    pub u_val: Vec<f64>
+}
+
+priv fn build_pivot(mut b: Build, c: u32, r: u32, v: f64) {
+    b.slot_of[c.to_u64()] = r
+    b.row_done[r.to_u64()] = true
+    b.order.push(r)
+    b.pivot[r.to_u64()] = v
+}
+
+priv fn build_u(mut b: Build, r: u32, c: u32, v: f64) {
+    b.u_row.push(r)
+    b.u_col.push(c)
+    b.u_val.push(v)
+}
+
+/// Factorises the basis whose variables are `head`: `j < a.len()` is column `j` of `a`, and
+/// `a.len() + i` is the slack of row `i`. Reorders `head` by slot. A singular basis is repaired
+/// with slacks, and `dropped` lists the variables that had to leave.
+pub fn Factor.build(mut f: Factor, a: Sparse, mut head: Vec<u32>) {
+    let m = f.m
+    let n = a.len()
+    f.l_index.clear()
+    f.l_value.clear()
+    f.l_cols.clear()
+    f.r_slot.clear()
+    f.r_start.clear()
+    f.r_start.push(0)
+    f.r_index.clear()
+    f.r_value.clear()
+    f.build_id += 1
+    f.updates = 0
+    f.dropped.clear()
+    for r in 0..m {
+        f.lc_start[r] = 0
+        f.lc_end[r] = 0
+    }
+    let b = Build { slot_of: Vec.filled(m, NONE), row_done: Vec.filled(m, false), order: Vec.with_capacity(m), pivot: Vec.filled(m, 1.0), u_row: [], u_col: [], u_val: [] }
+
+    // Slacks pivot on their own rows.
+    let left: Vec<u32> = []
+    for c in 0..m {
+        let v = head[c].to_u64()
+        if v >= n { build_pivot(mut b, c.to_u32(), (v - n).to_u32(), 1.0) } else { left.push(c.to_u32()) }
+    }
+
+    if left.len() > 0 {
+        build_singletons(mut f, a, head, left, mut b)
+        build_kernel(mut f, a, head, left, mut b)
+    }
+
+    // Repair a singular basis: rows without a pivot take their own slack.
+    let fresh: Vec<u32> = Vec.filled(m, NONE)
+    for c in 0..m {
+        let s = b.slot_of[c]
+        if s == NONE { f.dropped.push(head[c]) } else { fresh[s.to_u64()] = head[c] }
+    }
+    for r in 0..m {
+        if fresh[r] == NONE {
+            fresh[r] = (n + r).to_u32()
+            b.order.push(r.to_u32())
+            b.pivot[r] = 1.0
+        }
+    }
+    head = move fresh
+    finish_build(mut f, move b)
+}
+
+/// Peels off columns and rows with a single active entry; they need no elimination.
+priv fn build_singletons(mut f: Factor, a: Sparse, head: Vec<u32>, left: Vec<u32>, mut b: Build) {
+    let m = f.m
+    // The basis by rows, for the columns still left.
+    let r_start: Vec<u64> = Vec.filled(m + 1, 0)
+    for c in left {
+        let j = head[c.to_u64()].to_u64()
+        for k in a.start[j]..a.start[j + 1] { r_start[a.index[k].to_u64() + 1] += 1 }
+    }
+    for r in 0..m { r_start[r + 1] += r_start[r] }
+    let at = r_start.clone()
+    let r_col: Vec<u32> = Vec.filled(r_start[m], 0)
+    let c_count: Vec<u32> = Vec.filled(m, 0)
+    let r_count: Vec<u32> = Vec.filled(m, 0)
+    let c_queue: Vec<u32> = []
+    let r_queue: Vec<u32> = []
+    for c in left {
+        let j = head[c.to_u64()].to_u64()
+        let active: u32 = 0
+        for k in a.start[j]..a.start[j + 1] {
+            let i = a.index[k].to_u64()
+            r_col[at[i]] = c
+            at[i] += 1
+            r_count[i] += 1
+            if !b.row_done[i] { active += 1 }
+        }
+        c_count[c.to_u64()] = active
+        if active == 1 { c_queue.push(c) }
+    }
+    for r in 0..m {
+        if !b.row_done[r] && r_count[r] == 1 { r_queue.push(r.to_u32()) }
+    }
+
+    while c_queue.len() > 0 || r_queue.len() > 0 {
+        let c: u32 = NONE
+        let r: u32 = NONE
+        let pv: f64 = 0.0
+        if c_queue.len() > 0 {
+            c = c_queue.pop() ?? NONE
+            if b.slot_of[c.to_u64()] != NONE || c_count[c.to_u64()] != 1 { continue }
+            let j = head[c.to_u64()].to_u64()
+            for k in a.start[j]..a.start[j + 1] {
+                if !b.row_done[a.index[k].to_u64()] {
+                    r = a.index[k]
+                    pv = a.value[k]
+                }
+            }
+            if pv.abs() < 1e-7 { continue }
+        } else {
+            r = r_queue.pop() ?? NONE
+            let ru = r.to_u64()
+            if b.row_done[ru] || r_count[ru] != 1 { continue }
+            for k in r_start[ru]..r_start[ru + 1] {
+                if b.slot_of[r_col[k].to_u64()] == NONE { c = r_col[k] }
+            }
+            let j = head[c.to_u64()].to_u64()
+            let big: f64 = 0.0
+            for k in a.start[j]..a.start[j + 1] {
+                let i = a.index[k]
+                if !b.row_done[i.to_u64()] {
+                    big = std.f64.max(big, a.value[k].abs())
+                    if i == r { pv = a.value[k] }
+                }
+            }
+            if pv.abs() < 0.01 * big || pv.abs() < 1e-7 { continue }
+        }
+        let j = head[c.to_u64()].to_u64()
+        let l_from = f.l_index.len()
+        for k in a.start[j]..a.start[j + 1] {
+            let i = a.index[k]
+            let iu = i.to_u64()
+            if i == r { continue }
+            if b.row_done[iu] {
+                build_u(mut b, i, c, a.value[k])
+            } else {
+                f.l_index.push(i)
+                f.l_value.push(a.value[k] / pv)
+                r_count[iu] -= 1
+                if r_count[iu] == 1 { r_queue.push(i) }
+            }
+        }
+        let l_to = f.l_index.len()
+        if l_to > l_from {
+            f.lc_start[r.to_u64()] = l_from
+            f.lc_end[r.to_u64()] = l_to
+            f.l_cols.push(r)
+        }
+        build_pivot(mut b, c, r, pv)
+        for k in r_start[r.to_u64()]..r_start[r.to_u64() + 1] {
+            let c2 = r_col[k].to_u64()
+            if b.slot_of[c2] == NONE {
+                c_count[c2] -= 1
+                if c_count[c2] == 1 { c_queue.push(c2.to_u32()) }
+            }
+        }
+    }
+}
+
+/// Markowitz elimination of what the singletons left behind.
+priv fn build_kernel(mut f: Factor, a: Sparse, head: Vec<u32>, left: Vec<u32>, mut b: Build) {
+    let m = f.m
+    let todo: u64 = 0
+    for c in left { if b.slot_of[c.to_u64()] == NONE { todo += 1 } }
+    if todo == 0 { return }
+
+    // Active columns with values, active rows with column numbers only.
+    let c_start: Vec<u64> = Vec.filled(m, 0)
+    let c_len: Vec<u64> = Vec.filled(m, 0)
+    let c_cap: Vec<u64> = Vec.filled(m, 0)
+    let c_max: Vec<f64> = Vec.filled(m, 0.0)
+    let ci: Vec<u32> = []
+    let cv: Vec<f64> = []
+    let r_len: Vec<u64> = Vec.filled(m, 0)
+    for c in left {
+        let cu = c.to_u64()
+        if b.slot_of[cu] != NONE { continue }
+        let j = head[cu].to_u64()
+        c_start[cu] = ci.len()
+        let big: f64 = 0.0
+        for k in a.start[j]..a.start[j + 1] {
+            let i = a.index[k]
+            if b.row_done[i.to_u64()] {
+                build_u(mut b, i, c, a.value[k])
+            } else {
+                ci.push(i)
+                cv.push(a.value[k])
+                big = std.f64.max(big, a.value[k].abs())
+                r_len[i.to_u64()] += 1
+            }
+        }
+        let len = ci.len() - c_start[cu]
+        c_len[cu] = len
+        c_max[cu] = big
+        c_cap[cu] = len * 2 + 4
+        for _ in len..c_cap[cu] {
+            ci.push(0)
+            cv.push(0.0)
+        }
+    }
+    let r_start: Vec<u64> = Vec.filled(m, 0)
+    let r_cap: Vec<u64> = Vec.filled(m, 0)
+    let total: u64 = 0
+    for r in 0..m {
+        if b.row_done[r] { continue }
+        r_start[r] = total
+        r_cap[r] = r_len[r] * 2 + 4
+        total += r_cap[r]
+        r_len[r] = 0
+    }
+    let ri: Vec<u32> = Vec.filled(total, 0)
+    let cols = counts_new(m)
+    let rows = counts_new(m)
+    for c in left {
+        let cu = c.to_u64()
+        if b.slot_of[cu] != NONE { continue }
+        for k in c_start[cu]..c_start[cu] + c_len[cu] {
+            let i = ci[k].to_u64()
+            ri[r_start[i] + r_len[i]] = c
+            r_len[i] += 1
+        }
+        counts_link(mut cols, c, c_len[cu])
+    }
+    for r in 0..m {
+        if !b.row_done[r] { counts_link(mut rows, r.to_u32(), r_len[r]) }
+    }
+
+    // Multipliers of the current pivot, dense by row.
+    let mult: Vec<f64> = Vec.filled(m, 0.0)
+    let seen: Vec<bool> = Vec.filled(m, false)
+
+    while todo > 0 {
+        // Find a pivot with a low Markowitz count that is not small in its column.
+        let best_r: u32 = NONE
+        let best_c: u32 = NONE
+        let best_v: f64 = 0.0
+        let best_merit: u64 = std.u64.MAX
+        let tried: u64 = 0
+        let count: u64 = 1
+        while count <= todo {
+            let floor = (count - 1) * (count - 1)
+            if best_merit <= floor { break }
+            let c = cols.first[count]
+            while c != NONE {
+                let cu = c.to_u64()
+                let next = cols.next[cu]
+                if c_max[cu] < MIN_PIVOT {
+                    counts_unlink(mut cols, c)
+                    c = next
+                    continue
+                }
+                let limit = std.f64.max(0.1 * c_max[cu], MIN_PIVOT)
+                for k in c_start[cu]..c_start[cu] + c_len[cu] {
+                    let v = cv[k]
+                    if v.abs() >= limit {
+                        let merit = (count - 1) * (r_len[ci[k].to_u64()] - 1)
+                        if merit < best_merit || (merit == best_merit && v.abs() > best_v.abs()) {
+                            best_merit = merit
+                            best_r = ci[k]
+                            best_c = c
+                            best_v = v
+                        }
+                    }
+                }
+                tried += 1
+                if best_r != NONE && (best_merit <= floor || tried >= 6) { break }
+                c = next
+            }
+            if best_r != NONE && (best_merit <= floor || tried >= 6) { break }
+            let r = rows.first[count]
+            while r != NONE {
+                let ru = r.to_u64()
+                for q in r_start[ru]..r_start[ru] + r_len[ru] {
+                    let cu = ri[q].to_u64()
+                    let merit = (count - 1) * (c_len[cu] - 1)
+                    if merit >= best_merit { continue }
+                    let k = c_start[cu]
+                    while ci[k] != r { k += 1 }
+                    let v = cv[k]
+                    if v.abs() >= std.f64.max(0.1 * c_max[cu], MIN_PIVOT) {
+                        best_merit = merit
+                        best_r = r
+                        best_c = ri[q]
+                        best_v = v
+                    }
+                }
+                tried += 1
+                if best_r != NONE && (best_merit <= floor || tried >= 6) { break }
+                r = rows.next[ru]
+            }
+            if best_r != NONE && tried >= 6 { break }
+            count += 1
+        }
+        if best_r == NONE { break }
+
+        // Take the pivot column out: its other entries become the multipliers.
+        let r = best_r
+        let c = best_c
+        let ru = r.to_u64()
+        let cu = c.to_u64()
+        counts_unlink(mut cols, c)
+        counts_unlink(mut rows, r)
+        let l_from = f.l_index.len()
+        for k in c_start[cu]..c_start[cu] + c_len[cu] {
+            let i = ci[k]
+            if i == r { continue }
+            let iu = i.to_u64()
+            let l = cv[k] / best_v
+            f.l_index.push(i)
+            f.l_value.push(l)
+            mult[iu] = l
+            let q = r_start[iu]
+            while ri[q] != c { q += 1 }
+            r_len[iu] -= 1
+            ri[q] = ri[r_start[iu] + r_len[iu]]
+        }
+        let l_to = f.l_index.len()
+        if l_to > l_from {
+            f.lc_start[ru] = l_from
+            f.lc_end[ru] = l_to
+            f.l_cols.push(r)
+        }
+
+        // Update every other column with an entry in the pivot row.
+        for q in r_start[ru]..r_start[ru] + r_len[ru] {
+            let c2 = ri[q]
+            if c2 == c { continue }
+            let c2u = c2.to_u64()
+            let from = c_start[c2u]
+            let k = from
+            while ci[k] != r { k += 1 }
+            let u = cv[k]
+            build_u(mut b, r, c2, u)
+            let len = c_len[c2u] - 1
+            ci[k] = ci[from + len]
+            cv[k] = cv[from + len]
+            let big: f64 = 0.0
+            if l_to > l_from {
+                k = from
+                while k < from + len {
+                    let i = ci[k].to_u64()
+                    let l = mult[i]
+                    if l != 0.0 {
+                        seen[i] = true
+                        let v = cv[k] - l * u
+                        if v.abs() < DROP {
+                            len -= 1
+                            ci[k] = ci[from + len]
+                            cv[k] = cv[from + len]
+                            let p = r_start[i]
+                            while ri[p] != c2 { p += 1 }
+                            r_len[i] -= 1
+                            ri[p] = ri[r_start[i] + r_len[i]]
+                            continue
+                        }
+                        cv[k] = v
+                    }
+                    big = std.f64.max(big, cv[k].abs())
+                    k += 1
+                }
+                // Fill-in.
+                let need = len + (l_to - l_from)
+                if need > c_cap[c2u] {
+                    let to = ci.len()
+                    let cap = need * 2
+                    for p in 0..len {
+                        let i = ci[from + p]
+                        let v = cv[from + p]
+                        ci.push(i)
+                        cv.push(v)
+                    }
+                    for _ in len..cap {
+                        ci.push(0)
+                        cv.push(0.0)
+                    }
+                    c_start[c2u] = to
+                    c_cap[c2u] = cap
+                    from = to
+                }
+                for p in l_from..l_to {
+                    let i = f.l_index[p]
+                    let iu = i.to_u64()
+                    if seen[iu] {
+                        seen[iu] = false
+                        continue
+                    }
+                    let v = -(f.l_value[p] * u)
+                    if v.abs() < DROP { continue }
+                    ci[from + len] = i
+                    cv[from + len] = v
+                    len += 1
+                    big = std.f64.max(big, v.abs())
+                    if r_len[iu] == r_cap[iu] {
+                        let to = ri.len()
+                        let cap = r_len[iu] * 2 + 4
+                        for z in 0..r_len[iu] {
+                            let moved = ri[r_start[iu] + z]
+                            ri.push(moved)
+                        }
+                        for _ in r_len[iu]..cap { ri.push(0) }
+                        r_start[iu] = to
+                        r_cap[iu] = cap
+                    }
+                    ri[r_start[iu] + r_len[iu]] = c2
+                    r_len[iu] += 1
+                }
+            } else {
+                for p in from..from + len { big = std.f64.max(big, cv[p].abs()) }
+            }
+            c_len[c2u] = len
+            c_max[c2u] = big
+            counts_unlink(mut cols, c2)
+            counts_link(mut cols, c2, len)
+        }
+        for p in l_from..l_to {
+            let i = f.l_index[p]
+            mult[i.to_u64()] = 0.0
+            counts_unlink(mut rows, i)
+            counts_link(mut rows, i, r_len[i.to_u64()])
+        }
+        build_pivot(mut b, c, r, best_v)
+        todo -= 1
+    }
+}
+
+/// Turns the elimination's record into the arrays the solves read.
+priv fn finish_build(mut f: Factor, move b: Build) {
+    let m = f.m
+    // L by rows.
+    let nl = f.l_index.len()
+    for r in 0..m { f.lr_end[r] = 0 }
+    for i in f.l_index { f.lr_end[i.to_u64()] += 1 }
+    let total: u64 = 0
+    for r in 0..m {
+        let count = f.lr_end[r]
+        f.lr_start[r] = total
+        f.lr_end[r] = total
+        total += count
+    }
+    f.lr_index = Vec.filled(nl, 0)
+    f.lr_value = Vec.filled(nl, 0.0)
+    for r in f.l_cols {
+        for k in f.lc_start[r.to_u64()]..f.lc_end[r.to_u64()] {
+            let i = f.l_index[k].to_u64()
+            let p = f.lr_end[i]
+            f.lr_index[p] = r
+            f.lr_value[p] = f.l_value[k]
+            f.lr_end[i] = p + 1
+        }
+    }
+    f.l_rows.clear()
+    for r in b.order {
+        if f.lr_end[r.to_u64()] > f.lr_start[r.to_u64()] { f.l_rows.push(r) }
+    }
+
+    // U both ways, leaving room in each row for later updates.
+    let nu = b.u_row.len()
+    for r in 0..m {
+        f.uc_end[r] = 0
+        f.ur_end[r] = 0
+    }
+    for k in 0..nu {
+        let s = b.slot_of[b.u_col[k].to_u64()]
+        if s == NONE { continue }
+        f.uc_end[s.to_u64()] += 1
+        f.ur_end[b.u_row[k].to_u64()] += 1
+    }
+    let c_total: u64 = 0
+    let r_total: u64 = 0
+    for r in 0..m {
+        let cn = f.uc_end[r]
+        f.uc_start[r] = c_total
+        f.uc_end[r] = c_total
+        c_total += cn
+        let rn = f.ur_end[r]
+        f.ur_start[r] = r_total
+        f.ur_end[r] = r_total
+        f.ur_cap[r] = rn + 4
+        r_total += rn + 4
+    }
+    f.uc_index = Vec.filled(c_total, 0)
+    f.uc_value = Vec.filled(c_total, 0.0)
+    f.ur_index = Vec.filled(r_total, 0)
+    f.ur_value = Vec.filled(r_total, 0.0)
+    for k in 0..nu {
+        let s = b.slot_of[b.u_col[k].to_u64()]
+        if s == NONE { continue }
+        let r = b.u_row[k]
+        let v = b.u_val[k]
+        let p = f.uc_end[s.to_u64()]
+        f.uc_index[p] = r
+        f.uc_value[p] = v
+        f.uc_end[s.to_u64()] = p + 1
+        let q = f.ur_end[r.to_u64()]
+        f.ur_index[q] = s
+        f.ur_value[q] = v
+        f.ur_end[r.to_u64()] = q + 1
+    }
+    for k in 0..m { f.place[b.order[k].to_u64()] = k }
+    let Build { order, pivot, .. } = move b
+    f.order = move order
+    f.pivot = move pivot
+    f.base_fill = nl + c_total + m
+}
+
+// ---------------------------------------------------------------------------
+// Solving
+// ---------------------------------------------------------------------------
+
+/// Solves with a triangular factor by visiting only what the nonzeros of `x` reach. Vector `r` of
+/// the factor is `index[start[r]..end[r]]`.
+priv fn solve_hyper(
+    start: [u64],
+    end: [u64],
+    index: [u32],
+    value: [f64],
+    pivot: Option<view Vec<f64>>,
+    mut x: SVec,
+    mut mark: Vec<bool>,
+    mut stack: Vec<u32>,
+    mut stack_at: Vec<u64>,
+    mut post: Vec<u32>,
+) {
+    post.clear()
+    for s in x.idx {
+        if mark[s.to_u64()] { continue }
+        mark[s.to_u64()] = true
+        let node = s.to_u64()
+        let at = start[node]
+        while true {
+            let stop = end[node]
+            let child: u32 = NONE
+            while at < stop {
+                let i = index[at]
+                at += 1
+                if !mark[i.to_u64()] {
+                    child = i
+                    break
+                }
+            }
+            if child != NONE {
+                stack.push(node.to_u32())
+                stack_at.push(at)
+                mark[child.to_u64()] = true
+                node = child.to_u64()
+                at = start[node]
+            } else {
+                post.push(node.to_u32())
+                if stack.len() == 0 { break }
+                node = (stack.pop() ?? 0).to_u64()
+                at = stack_at.pop() ?? 0
+            }
+        }
+    }
+    x.idx.clear()
+    let k = post.len()
+    while k > 0 {
+        k -= 1
+        let r = post[k]
+        let ru = r.to_u64()
+        mark[ru] = false
+        let v = x.val[ru]
+        if v.abs() <= DROP {
+            x.val[ru] = 0.0
+            continue
+        }
+        if pivot is .Some(p) {
+            v = v / p[ru]
+            x.val[ru] = v
+        }
+        x.idx.push(r)
+        for q in start[ru]..end[ru] {
+            x.val[index[q].to_u64()] -= v * value[q]
+        }
+    }
+}
+
+/// `x[index[k]] -= v * value[k]`.
+@inline priv fn axpy_neg(index: [u32], value: [f64], v: f64, mut x: [f64]) {
+    for k in 0..index.len() { x[index[k].to_u64()] -= v * value[k] }
+}
+
+priv fn go_hyper(x: SVec, expect: f64) -> bool {
+    x.packed && expect < HYPER_LIMIT && x.idx.len().to_f64() < HYPER_LIMIT * x.val.len().to_f64()
+}
+
+/// Solves `B y = x` in place. `expect` is the expected share of nonzeros in the result. With
+/// `keep`, saves what `update` needs when this column enters the basis.
+pub fn Factor.ftran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
+    let m = f.m
+    // L
+    if f.l_cols.len() > 0 {
+        if go_hyper(x, expect) {
+            solve_hyper(f.lc_start, f.lc_end, f.l_index, f.l_value, .None, mut x, mut f.mark, mut f.stack, mut f.stack_at, mut f.post)
+        } else {
+            for r in f.l_cols {
+                let ru = r.to_u64()
+                let v = x.val[ru]
+                if v.abs() > DROP {
+                    let a = f.lc_start[ru]
+                    let z = f.lc_end[ru]
+                    axpy_neg(f.l_index[a..z], f.l_value[a..z], v, mut x.val)
+                } else if v != 0.0 {
+                    x.val[ru] = 0.0
+                }
+            }
+            x.packed = false
+        }
+    }
+    // R
+    for t in 0..f.r_slot.len() {
+        let s: f64 = 0.0
+        for k in f.r_start[t]..f.r_start[t + 1] { s += f.r_value[k] * x.val[f.r_index[k].to_u64()] }
+        if s != 0.0 {
+            let p = f.r_slot[t]
+            if x.packed { x.add(p, s) } else { x.val[p.to_u64()] += s }
+        }
+    }
+    if keep {
+        f.spike_idx.clear()
+        f.spike_val.clear()
+        if x.packed {
+            for i in x.idx {
+                let v = x.val[i.to_u64()]
+                if v.abs() > DROP {
+                    f.spike_idx.push(i)
+                    f.spike_val.push(v)
+                }
+            }
+        } else {
+            for i in 0..m {
+                let v = x.val[i]
+                if v.abs() > DROP {
+                    f.spike_idx.push(i.to_u32())
+                    f.spike_val.push(v)
+                }
+            }
+        }
+    }
+    // U
+    if go_hyper(x, expect) {
+        solve_hyper(f.uc_start, f.uc_end, f.uc_index, f.uc_value, .Some(f.pivot), mut x, mut f.mark, mut f.stack, mut f.stack_at, mut f.post)
+        return
+    }
+    x.idx.clear()
+    let k = f.order.len()
+    while k > 0 {
+        k -= 1
+        let r = f.order[k]
+        if r == NONE { continue }
+        let ru = r.to_u64()
+        let v = x.val[ru]
+        if v == 0.0 { continue }
+        if v.abs() > DROP {
+            v = v / f.pivot[ru]
+            x.val[ru] = v
+            x.idx.push(r)
+            let a = f.uc_start[ru]
+            let z = f.uc_end[ru]
+            axpy_neg(f.uc_index[a..z], f.uc_value[a..z], v, mut x.val)
+        } else {
+            x.val[ru] = 0.0
+        }
+    }
+    x.packed = true
+}
+
+/// Solves `B^T y = x` in place. With `keep`, saves what `update` needs when `x` was the unit
+/// vector of the slot that leaves.
+pub fn Factor.btran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
+    // U
+    if go_hyper(x, expect) {
+        solve_hyper(f.ur_start, f.ur_end, f.ur_index, f.ur_value, .Some(f.pivot), mut x, mut f.mark, mut f.stack, mut f.stack_at, mut f.post)
+    } else {
+        let k: u64 = 0
+        if x.packed && x.idx.len() == 1 { k = f.place[x.idx[0].to_u64()] }
+        x.idx.clear()
+        while k < f.order.len() {
+            let r = f.order[k]
+            k += 1
+            if r == NONE { continue }
+            let ru = r.to_u64()
+            let v = x.val[ru]
+            if v == 0.0 { continue }
+            if v.abs() > DROP {
+                v = v / f.pivot[ru]
+                x.val[ru] = v
+                x.idx.push(r)
+                let a = f.ur_start[ru]
+                let z = f.ur_end[ru]
+                axpy_neg(f.ur_index[a..z], f.ur_value[a..z], v, mut x.val)
+            } else {
+                x.val[ru] = 0.0
+            }
+        }
+        x.packed = true
+    }
+    if keep {
+        f.row_idx.clear()
+        f.row_val.clear()
+        for i in x.idx {
+            f.row_idx.push(i)
+            f.row_val.push(x.val[i.to_u64()])
+        }
+    }
+    // R
+    let t = f.r_slot.len()
+    while t > 0 {
+        t -= 1
+        let v = x.val[f.r_slot[t].to_u64()]
+        if v == 0.0 { continue }
+        for k in f.r_start[t]..f.r_start[t + 1] { x.add(f.r_index[k], v * f.r_value[k]) }
+    }
+    // L
+    if f.l_rows.len() == 0 { return }
+    if go_hyper(x, expect) {
+        solve_hyper(f.lr_start, f.lr_end, f.lr_index, f.lr_value, .None, mut x, mut f.mark, mut f.stack, mut f.stack_at, mut f.post)
+        return
+    }
+    let k = f.l_rows.len()
+    while k > 0 {
+        k -= 1
+        let ru = f.l_rows[k].to_u64()
+        let v = x.val[ru]
+        if v.abs() > DROP {
+            let a = f.lr_start[ru]
+            let z = f.lr_end[ru]
+            axpy_neg(f.lr_index[a..z], f.lr_value[a..z], v, mut x.val)
+        }
+    }
+    x.repack(DROP)
+}
+
+// ---------------------------------------------------------------------------
+// Updating
+// ---------------------------------------------------------------------------
+
+/// Replaces the column at slot `p` by the column of the last `ftran` with `keep`. The last `btran`
+/// with `keep` must have been of slot `p`. Returns the relative error of the new pivot against
+/// `alpha`, the entering column's value at `p`; a large one calls for a fresh `build`.
+pub fn Factor.update(mut f: Factor, p: u32, alpha: f64) -> f64 {
+    let pu = p.to_u64()
+    // Drop row p and column p of U.
+    for q in f.ur_start[pu]..f.ur_end[pu] {
+        let j = f.ur_index[q].to_u64()
+        let k = f.uc_start[j]
+        while f.uc_index[k] != p { k += 1 }
+        let last = f.uc_end[j] - 1
+        f.uc_index[k] = f.uc_index[last]
+        f.uc_value[k] = f.uc_value[last]
+        f.uc_end[j] = last
+    }
+    f.ur_end[pu] = f.ur_start[pu]
+    for q in f.uc_start[pu]..f.uc_end[pu] {
+        let i = f.uc_index[q].to_u64()
+        let k = f.ur_start[i]
+        while f.ur_index[k] != p { k += 1 }
+        let last = f.ur_end[i] - 1
+        f.ur_index[k] = f.ur_index[last]
+        f.ur_value[k] = f.ur_value[last]
+        f.ur_end[i] = last
+    }
+
+    // The row eta that clears what is left of row p.
+    let old = f.pivot[pu]
+    let fresh: f64 = 0.0
+    let eta_from = f.r_index.len()
+    for k in 0..f.row_idx.len() {
+        if f.row_idx[k] != p {
+            let v = f.row_val[k] * old
+            if v.abs() > DROP {
+                f.r_index.push(f.row_idx[k])
+                f.r_value.push(v)
+            }
+        }
+    }
+    if f.r_index.len() > eta_from {
+        f.r_slot.push(p)
+        let end = f.r_index.len()
+        f.r_start.push(end)
+    }
+
+    // The spike becomes the new last column.
+    let from = f.uc_index.len()
+    for k in 0..f.spike_idx.len() {
+        let i = f.spike_idx[k]
+        let v = f.spike_val[k]
+        if i == p {
+            fresh += v
+            continue
+        }
+        f.uc_index.push(i)
+        f.uc_value.push(v)
+        let iu = i.to_u64()
+        let used = f.ur_end[iu] - f.ur_start[iu]
+        if used == f.ur_cap[iu] {
+            let to = f.ur_index.len()
+            for z in f.ur_start[iu]..f.ur_end[iu] {
+                let ix = f.ur_index[z]
+                let vx = f.ur_value[z]
+                f.ur_index.push(ix)
+                f.ur_value.push(vx)
+            }
+            let cap = used * 2 + 4
+            for _ in used..cap {
+                f.ur_index.push(0)
+                f.ur_value.push(0.0)
+            }
+            f.ur_start[iu] = to
+            f.ur_end[iu] = to + used
+            f.ur_cap[iu] = cap
+        }
+        let at = f.ur_end[iu]
+        f.ur_index[at] = p
+        f.ur_value[at] = v
+        f.ur_end[iu] = at + 1
+    }
+    f.uc_start[pu] = from
+    f.uc_end[pu] = f.uc_index.len()
+    f.order[f.place[pu]] = NONE
+    f.place[pu] = f.order.len()
+    f.order.push(p)
+    f.updates += 1
+
+    // Two ways to get the new pivot: through the tableau, and through the eta itself.
+    let want = alpha * old
+    f.pivot[pu] = want
+    if f.r_index.len() > eta_from {
+        for k in 0..f.spike_idx.len() { f.work[f.spike_idx[k].to_u64()] = f.spike_val[k] }
+        for k in eta_from..f.r_index.len() { fresh += f.r_value[k] * f.work[f.r_index[k].to_u64()] }
+        for i in f.spike_idx { f.work[i.to_u64()] = 0.0 }
+    }
+    (fresh - want).abs() / std.f64.max(want.abs(), 1e-12)
+}
+
+/// A copy of the factors, for `take_from`. The scratch space and saved vectors are left out.
+pub fn Factor.duplicate(f: Factor) -> Factor {
+    let c = Factor.new(0)
+    c.take_from(f)
+    c
+}
+
+/// Takes over the factors of `from`. Much cheaper than building them again.
+pub fn Factor.take_from(mut f: Factor, from: Factor) {
+    if f.build_id != from.build_id || f.m != from.m {
+        f.m = from.m
+        f.build_id = from.build_id
+        f.base_fill = from.base_fill
+        f.lc_start = from.lc_start.clone()
+        f.lc_end = from.lc_end.clone()
+        f.l_index = from.l_index.clone()
+        f.l_value = from.l_value.clone()
+        f.lr_start = from.lr_start.clone()
+        f.lr_end = from.lr_end.clone()
+        f.lr_index = from.lr_index.clone()
+        f.lr_value = from.lr_value.clone()
+        f.l_cols = from.l_cols.clone()
+        f.l_rows = from.l_rows.clone()
+    }
+    f.r_slot = from.r_slot.clone()
+    f.r_start = from.r_start.clone()
+    f.r_index = from.r_index.clone()
+    f.r_value = from.r_value.clone()
+    f.pivot = from.pivot.clone()
+    f.uc_start = from.uc_start.clone()
+    f.uc_end = from.uc_end.clone()
+    f.uc_index = from.uc_index.clone()
+    f.uc_value = from.uc_value.clone()
+    f.ur_start = from.ur_start.clone()
+    f.ur_end = from.ur_end.clone()
+    f.ur_cap = from.ur_cap.clone()
+    f.ur_index = from.ur_index.clone()
+    f.ur_value = from.ur_value.clone()
+    f.order = from.order.clone()
+    f.place = from.place.clone()
+    f.updates = from.updates
+}
+
+/// Whether the factors have grown enough that rebuilding them pays.
+pub fn Factor.is_stale(f: Factor) -> bool {
+    let fill = f.r_index.len() + f.uc_index.len() + f.l_index.len() + f.m
+    f.updates >= 100 || (f.updates >= 20 && fill > 3 * f.base_fill + 1000)
+}

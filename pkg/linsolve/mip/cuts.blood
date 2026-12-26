@@ -1,0 +1,881 @@
+/// Cutting planes: mixed-integer rounding of tableau rows, of single rows and of zero-half sums, and
+/// lifted knapsack covers.
+///
+/// Every cut starts from an aggregation of LP rows, written over shifted variables `z >= 0`: a
+/// column becomes its distance from a bound, or from a bound that depends on another column. Slacks
+/// are shifted the same way. Rounding works on that form, and the result is translated back.
+namespace linsolve.mip
+
+/// Nodes in a row at which a cut may be slack before it leaves the LP.
+priv const PATIENCE: u32 = 4
+
+/// `value * x[index] <= rhs`.
+pub struct Cut {
+    pub index: Vec<u32>
+    pub value: Vec<f64>
+    pub rhs: f64
+    /// How far the LP point violates it, per unit of length.
+    pub efficacy: f64
+}
+
+/// `x <= slope * y + base` (or `>=`), from a row with two columns.
+@derive(Copy) priv struct VarBound {
+    pub y: u32
+    pub slope: f64
+    pub base: f64
+}
+
+/// How a term of the aggregation was shifted.
+@derive(Copy, Eq) priv enum Shift { Lower, Upper, VarLower, VarUpper }
+
+/// One shifted variable: `coef * z`, `z >= 0`.
+@derive(Copy) priv struct Item {
+    /// The column, or `n + i` for the slack of LP row `i`.
+    pub id: u32
+    pub shift: Shift
+    pub integer: bool
+    pub coef: f64
+    /// Its value at the LP point.
+    pub at: f64
+    /// Its upper bound.
+    pub cap: f64
+}
+
+/// The LP's rows, cuts found earlier, and scratch space for separation.
+pub struct Separator {
+    pub n: u64
+    /// The model's rows; the LP's rows after those are cuts.
+    pub m: u64
+    pub rows: linsolve.lp.Sparse
+    pub row_lower: Vec<f64>
+    pub row_upper: Vec<f64>
+    pub row_integral: Vec<bool>
+    /// For each LP row: a number that names its cut, and how often in a row it was slack.
+    pub id: Vec<u32>
+    pub age: Vec<u32>
+    pub next_id: u32
+    /// Cuts that left the LP, in case a later node violates them.
+    pub pool: Vec<Cut>
+    /// The point to cut off.
+    pub x: Vec<f64>
+    pub upper_by: Vec<Option<VarBound>>
+    pub lower_by: Vec<Option<VarBound>>
+    pub sum: linsolve.lp.SVec
+    pub out: linsolve.lp.SVec
+    pub items: Vec<Item>
+    pub cuts: Vec<Cut>
+    /// Whether the last round of cuts left the bound exactly where it was. Zero-half cuts are for
+    /// then: they can be long, and the others do well enough while the bound moves.
+    pub stalled: bool
+}
+
+pub fn Separator.new() -> Separator {
+    Separator { n: 0, m: 0, rows: linsolve.lp.Sparse.new(), row_lower: [], row_upper: [], row_integral: [], id: [], age: [], next_id: 0, pool: [], x: [], upper_by: [], lower_by: [], sum: linsolve.lp.SVec.new(0), out: linsolve.lp.SVec.new(0), items: [], cuts: [], stalled: false }
+}
+
+priv fn separator_for(s: Solver) -> Separator {
+    let n = s.p.col_count()
+    let m = s.p.row_count()
+    let sep = Separator.new()
+    sep.n = n
+    sep.m = m
+    sep.rows = s.rows.clone()
+    sep.row_lower = s.p.row_lower.clone()
+    sep.row_upper = s.p.row_upper.clone()
+    sep.row_integral = Vec.filled(m, true)
+    sep.id = Vec.filled(m, 0)
+    sep.age = Vec.filled(m, 0)
+    sep.upper_by = Vec.filled(n, .None)
+    sep.lower_by = Vec.filled(n, .None)
+    sep.sum = linsolve.lp.SVec.new(n)
+    sep.out = linsolve.lp.SVec.new(n)
+    find_var_bounds(s.p, s.rows, mut sep)
+    for i in 0..m {
+        for k in s.rows.start[i]..s.rows.start[i + 1] {
+            let a = s.rows.value[k]
+            if !s.p.integer[s.rows.index[k].to_u64()] || a != a.round() { sep.row_integral[i] = false }
+        }
+        let hi = s.p.row_upper[i]
+        let lo = s.p.row_lower[i]
+        if (hi < INF && hi != hi.round()) || (lo > -INF && lo != lo.round()) { sep.row_integral[i] = false }
+    }
+    sep
+}
+
+/// Finds columns whose bounds follow another, integer, column.
+priv fn find_var_bounds(p: linsolve.lp.Problem, rows: linsolve.lp.Sparse, mut sep: Separator) {
+    for i in 0..rows.len() {
+        let k = rows.start[i]
+        if rows.start[i + 1] - k != 2 { continue }
+        for side in 0..2u64 {
+            let x = rows.index[k + side]
+            let y = rows.index[k + 1 - side]
+            if p.integer[x.to_u64()] || !p.integer[y.to_u64()] { continue }
+            let a = rows.value[k + side]
+            let b = rows.value[k + 1 - side]
+            // a x + b y <= hi and a x + b y >= lo.
+            for z in 0..2u64 {
+                let rhs = if z == 0 { p.row_upper[i] } else { p.row_lower[i] }
+                if rhs.is_infinite() { continue }
+                let vb = VarBound { y, slope: -b / a, base: rhs / a }
+                if (a > 0.0) == (z == 0) { sep.upper_by[x.to_u64()] = .Some(vb) } else { sep.lower_by[x.to_u64()] = .Some(vb) }
+            }
+        }
+    }
+}
+
+/// Adds rounds of cuts to the root LP while they keep raising its bound.
+pub fn cut_loop(mut s: Solver) {
+    let sep = separator_for(s)
+    let max_rounds: u64 = if s.o.depth == 0 { 200 } else { 8 }
+    let first_bound = s.lp_objective()
+    let last_bound = first_bound
+    let dull: u64 = 0
+    let first_cost = s.total_iterations
+    // The bound that has not moved at all since `moved_at` iterations.
+    let flat_from = first_bound
+    let moved_at = s.total_iterations
+    let most = std.num.min(3 * s.total_iterations + 5000, s.o.iteration_limit)
+    for round in 0..max_rounds {
+        // A solution lets reduced costs tighten the root between rounds.
+        if round == 5 && s.o.heuristics && s.best == INF && s.fracs.len() > 0 { dive(mut s, .Largest) }
+        if s.fracs.len() == 0 || s.out_of_time() || s.root_bound >= s.cutoff() { break }
+        if !add_round(mut s, mut sep, 1) { break }
+        let status = s.solve_lp(std.u64.MAX)
+        if status == .Infeasible || status == .Cutoff {
+            s.root_bound = s.cutoff()
+            break
+        }
+        if status != .Optimal { break }
+        let z = s.lp_objective()
+        note_root(mut s)
+        s.find_fracs()
+        if s.o.heuristics { try_rounding(mut s) }
+        if s.best < INF {
+            // Tighter root bounds make the next cuts stronger.
+            fix_by_reduced_cost(mut s, z)
+            if s.dom.failed || !s.dom.propagate(s.p, s.rows) {
+                s.root_bound = s.cutoff()
+                break
+            }
+            s.commit()
+            if s.moved_off_point() {
+                if s.solve_lp(std.u64.MAX) != .Optimal {
+                    s.root_bound = s.cutoff()
+                    break
+                }
+                note_root(mut s)
+                s.find_fracs()
+                z = s.lp_objective()
+            }
+        }
+        // Stop when the bound has stalled for a few rounds.
+        let total = std.f64.max(z - first_bound, 1e-9)
+        if z - flat_from > 1e-7 * std.f64.max(z.abs(), 1.0) {
+            flat_from = z
+            moved_at = s.total_iterations - s.heuristic_iterations
+        }
+        if z - last_bound < 0.002 * total + 1e-9 * z.abs() {
+            dull += 1
+        } else {
+            dull = 0
+        }
+        last_bound = z
+        // A bound shared by many LP solutions gives way only once all of them are cut off, so go on
+        // for longer when rounds cost little next to the first LP.
+        let since = s.total_iterations - s.heuristic_iterations - moved_at
+        sep.stalled = since > 0
+        if (dull >= 5 && (since == 0 || since * 2 > first_cost)) || dull >= 20 || s.total_iterations - s.heuristic_iterations > most { break }
+    }
+    s.sep = move sep
+}
+
+/// Cuts off the LP point of a node with cuts that hold everywhere. Returns whether any were found;
+/// the LP then needs solving again.
+pub fn cut_node(mut s: Solver) -> bool {
+    let sep = std.mem.replace(mut s.sep, Separator.new())
+    let found = add_round(mut s, mut sep, PATIENCE)
+    s.sep = move sep
+    found
+}
+
+/// Separates the LP point and puts the best cuts into the LP. Drops cuts that have been slack
+/// `patience` times in a row.
+priv fn add_round(mut s: Solver, mut sep: Separator, patience: u32) -> bool {
+    let n = sep.n
+    let m = sep.m
+    sep.x = s.lp_point()
+    sep.cuts.clear()
+    if patience == 1 { grow_older(s, mut sep) }
+    from_pool(mut sep)
+    from_lessons(mut s, mut sep)
+    if sep.stalled { separate_parity(mut s, mut sep) }
+    separate_tableau(mut s, mut sep)
+    separate_rows(mut s, mut sep)
+    let chosen = choose_cuts(mut sep.cuts, if patience == 1 { 50 + (m + n) / 10 } else { 20 + (m + n) / 50 })
+    if chosen.len() == 0 { return false }
+    rebuild_lp(mut s, mut sep, chosen, patience)
+    true
+}
+
+/// Counts for each cut how many times in a row it has been slack.
+priv fn grow_older(s: Solver, mut sep: Separator) {
+    for i in sep.m..sep.rows.len() { sep.age[i] = if s.lp.state[sep.n + i] == linsolve.lp.BASIC { sep.age[i] + 1 } else { 0 } }
+}
+
+/// Drops cuts from the LP once many of them have been slack at several nodes. Returns whether it
+/// did; the LP then needs solving again.
+pub fn trim_cuts(mut s: Solver) -> bool {
+    let sep = std.mem.replace(mut s.sep, Separator.new())
+    grow_older(s, mut sep)
+    let old: u64 = 0
+    for i in sep.m..sep.age.len() { if sep.age[i] >= PATIENCE { old += 1 } }
+    let trim = old > 5 && old * 5 > sep.age.len() - sep.m
+    if trim { rebuild_lp(mut s, mut sep, [], PATIENCE) }
+    s.sep = move sep
+    trim
+}
+
+/// Replaces the LP by one with the cuts of `chosen`, without those slack `patience` times in a row.
+/// The basis stays.
+priv fn rebuild_lp(mut s: Solver, mut sep: Separator, chosen: Vec<Cut>, patience: u32) {
+    let n = sep.n
+    let m = sep.m
+    let kept = linsolve.lp.Sparse.new()
+    let state: Vec<u8> = [s.lp.state[j] for j in 0..n + m]
+    let scale: Vec<f64> = [s.lp.scale[j] for j in 0..n + m]
+    // Adding or dropping rows with basic slacks leaves the other edge weights as they are.
+    let weight: Vec<f64> = Vec.filled(n + sep.rows.len(), 1.0)
+    for r in 0..s.lp.m { weight[s.lp.head[r].to_u64()] = s.lp.weight[r] }
+    let weights: Vec<f64> = [weight[j] for j in 0..n + m]
+    let lower: Vec<f64> = []
+    let upper: Vec<f64> = []
+    let integral: Vec<bool> = []
+    let id: Vec<u32> = []
+    let age: Vec<u32> = []
+    for i in 0..sep.rows.len() {
+        if i >= m {
+            if sep.age[i] >= patience && s.lp.state[n + i] == linsolve.lp.BASIC {
+                if patience > 1 { sep.keep_in_pool(i) }
+                continue
+            }
+            state.push(s.lp.state[n + i])
+            scale.push(s.lp.scale[n + i])
+            weights.push(weight[n + i])
+        }
+        for k in sep.rows.start[i]..sep.rows.start[i + 1] { kept.push(sep.rows.index[k], sep.rows.value[k]) }
+        kept.finish_vector()
+        lower.push(sep.row_lower[i])
+        upper.push(sep.row_upper[i])
+        integral.push(sep.row_integral[i])
+        id.push(sep.id[i])
+        age.push(sep.age[i])
+    }
+    for c in chosen {
+        let whole = c.rhs == c.rhs.round()
+        for k in 0..c.index.len() {
+            kept.push(c.index[k], c.value[k])
+            if c.value[k] != c.value[k].round() || !s.p.integer[c.index[k].to_u64()] { whole = false }
+        }
+        kept.finish_vector()
+        lower.push(-INF)
+        upper.push(c.rhs)
+        integral.push(whole)
+        state.push(linsolve.lp.BASIC)
+        weights.push(1.0)
+        sep.next_id += 1
+        id.push(sep.next_id)
+        age.push(0)
+    }
+    sep.rows = move kept
+    sep.row_lower = move lower
+    sep.row_upper = move upper
+    sep.row_integral = move integral
+    sep.id = move id
+    sep.age = move age
+    install_lp(mut s, sep, scale)
+    s.lp.load_basis(state)
+    for r in 0..s.lp.m { s.lp.weight[r] = weights[s.lp.head[r].to_u64()] }
+    s.cut_ids.push([sep.id[i] for i in m..sep.id.len()])
+}
+
+/// Remembers the cut in LP row `i`.
+priv fn Separator.keep_in_pool(mut sep: Separator, i: u64) {
+    if sep.pool.len() >= 1000 {
+        // Forget the older half.
+        let skip: u64 = 500
+        let old: Vec<Cut> = std.mem.take(mut sep.pool)
+        for c in move old { if skip > 0 { skip -= 1 } else { sep.pool.push(move c) } }
+    }
+    let from = sep.rows.start[i]
+    let to = sep.rows.start[i + 1]
+    sep.pool.push(Cut { index: sep.rows.index[from..to].to_vec(), value: sep.rows.value[from..to].to_vec(), rhs: sep.row_upper[i], efficacy: 0.0 })
+}
+
+/// Offers the pool's cuts that the point violates.
+priv fn from_pool(mut sep: Separator) {
+    let k: u64 = 0
+    while k < sep.pool.len() {
+        let act: f64 = 0.0
+        let norm: f64 = 0.0
+        for q in 0..sep.pool[k].index.len() {
+            let v = sep.pool[k].value[q]
+            act += v * sep.x[sep.pool[k].index[q].to_u64()]
+            norm += v * v
+        }
+        let by = (act - sep.pool[k].rhs) / norm.sqrt()
+        if by < 1e-3 {
+            k += 1
+            continue
+        }
+        let c = sep.pool.swap_remove(k) ?? Cut { index: [], value: [], rhs: 0.0, efficacy: 0.0 }
+        c.efficacy = by
+        sep.cuts.push(move c)
+    }
+}
+
+/// Replaces the LP by one with these rows, under the current domain.
+priv fn install_lp(mut s: Solver, sep: Separator, scale: Vec<f64>) {
+    let q = linsolve.lp.Problem {
+        cols: sep.rows.transpose(s.p.col_count())
+        cost: s.p.cost.clone()
+        lower: s.dom.lower.clone()
+        upper: s.dom.upper.clone()
+        integer: s.p.integer.clone()
+        row_lower: sep.row_lower.clone()
+        row_upper: sep.row_upper.clone()
+        offset: s.p.offset
+    }
+    let iterations = s.lp.iterations
+    let lp = linsolve.lp.Simplex.new_scaled(q, scale)
+    lp.deadline = s.o.deadline
+    lp.perturb = false
+    lp.iterations = iterations
+    s.lp = move lp
+}
+
+// ---------------------------------------------------------------------------
+// Aggregations
+// ---------------------------------------------------------------------------
+
+/// One aggregation for each basic column that should be integer and is not.
+priv fn separate_tableau(mut s: Solver, mut sep: Separator) {
+    let n = sep.n
+    let list: Vec<(f64, u64)> = []
+    for r in 0..s.lp.m {
+        let j = s.lp.head[r].to_u64()
+        if j >= n || !s.p.integer[j] { continue }
+        let v = s.lp.value(j)
+        let f = (v - v.round()).abs()
+        if f > 0.005 { list.push((f, r)) }
+    }
+    list.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let rho = linsolve.lp.SVec.new(s.lp.m)
+    let mult: Vec<(u32, f64)> = []
+    for k in 0..std.num.min(list.len(), 200) {
+        if s.out_of_time() { return }
+        let r = list[k].1
+        let j = s.lp.head[r].to_u64()
+        rho.clear()
+        rho.add(r.to_u32(), 1.0)
+        s.lp.factor.btran(mut rho, s.lp.dens_rho, false)
+        mult.clear()
+        // Undo the LP's scaling so that column j has coefficient one.
+        let top: f64 = 0.0
+        for i in rho.idx {
+            let v = rho.val[i.to_u64()] * s.lp.scale[j] / s.lp.scale[n + i.to_u64()]
+            if v.abs() > 1e-9 {
+                mult.push((i, v))
+                top = std.f64.max(top, v.abs())
+            }
+        }
+        if mult.len() == 0 || top > 1e6 { continue }
+        aggregate(s, mut sep, mult)
+    }
+}
+
+/// Every model row on its own, in both directions.
+priv fn separate_rows(mut s: Solver, mut sep: Separator) {
+    let m = sep.m
+    let mult: Vec<(u32, f64)> = []
+    for i in 0..m {
+        if i % 256 == 0 && s.out_of_time() { return }
+        // A row with room to spare rarely gives a violated cut.
+        let act: f64 = 0.0
+        let norm: f64 = 0.0
+        let mixed = false
+        for k in sep.rows.start[i]..sep.rows.start[i + 1] {
+            let j = sep.rows.index[k].to_u64()
+            act += sep.rows.value[k] * sep.x[j]
+            norm += sep.rows.value[k] * sep.rows.value[k]
+            if s.p.integer[j] || sep.upper_by[j].is_some() || sep.lower_by[j].is_some() { mixed = true }
+        }
+        if !mixed { continue }
+        let room = std.f64.min(sep.row_upper[i] - act, act - sep.row_lower[i])
+        if room > 0.1 * norm.sqrt() { continue }
+        mult.clear()
+        mult.push((i.to_u32(), 1.0))
+        aggregate(s, mut sep, mult)
+        // Add rows that cancel continuous columns strictly between their bounds, up to a point.
+        for _ in 0..5u64 {
+            if !extend(s, sep, mut mult) { break }
+            aggregate(s, mut sep, mult)
+        }
+    }
+}
+
+/// How far a continuous column is from every bound it could be shifted to.
+priv fn freedom(s: Solver, sep: Separator, j: u64) -> f64 {
+    let v = sep.x[j]
+    let gap = std.f64.min(v - s.root_lower[j], s.root_upper[j] - v)
+    if sep.upper_by[j] is .Some(b) { gap = std.f64.min(gap, b.slope * sep.x[b.y.to_u64()] + b.base - v) }
+    if sep.lower_by[j] is .Some(b) { gap = std.f64.min(gap, v - b.slope * sep.x[b.y.to_u64()] - b.base) }
+    gap
+}
+
+/// Adds a tight row to `mult` that cancels the column of `sep.sum` with the most freedom.
+priv fn extend(s: Solver, sep: Separator, mut mult: Vec<(u32, f64)>) -> bool {
+    let list: Vec<(f64, u32)> = []
+    for c in sep.sum.idx {
+        let j = c.to_u64()
+        if s.p.integer[j] || sep.sum.val[j].abs() < 1e-9 { continue }
+        let f = freedom(s, sep, j)
+        if f > 1e-6 { list.push((f, c)) }
+    }
+    list.sort_by { (a: (f64, u32), b: (f64, u32)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    for e in list {
+        let j = e.1.to_u64()
+        let pick: u32 = linsolve.lp.NONE
+        let by: f64 = 0.0
+        let fewest = std.u64.MAX
+        for k in s.p.cols.start[j]..s.p.cols.start[j + 1] {
+            let i = s.p.cols.index[k].to_u64()
+            let size = sep.rows.start[i + 1] - sep.rows.start[i]
+            if size >= fewest || size < 3 { continue }
+            let used = false
+            for q in mult { if q.0.to_u64() == i { used = true } }
+            if used { continue }
+            let act: f64 = 0.0
+            for q in sep.rows.start[i]..sep.rows.start[i + 1] { act += sep.rows.value[q] * sep.x[sep.rows.index[q].to_u64()] }
+            if std.f64.min(sep.row_upper[i] - act, act - sep.row_lower[i]) > 1e-6 { continue }
+            fewest = size
+            pick = i.to_u32()
+            by = -sep.sum.val[j] / s.p.cols.value[k]
+        }
+        if pick != linsolve.lp.NONE && by.abs() < 1e4 && by.abs() > 1e-4 {
+            mult.push((pick, by))
+            return true
+        }
+    }
+    false
+}
+
+/// Sums the rows of `mult` and looks for cuts in the sum, read as `<=` and as `>=`.
+priv fn aggregate(s: Solver, mut sep: Separator, mult: Vec<(u32, f64)>) {
+    sep.sum.clear()
+    for e in mult {
+        let i = e.0.to_u64()
+        for k in sep.rows.start[i]..sep.rows.start[i + 1] { sep.sum.add(sep.rows.index[k], e.1 * sep.rows.value[k]) }
+    }
+    if sep.sum.idx.len() > 1000 + sep.n / 10 { return }
+    for sign in [1.0f64, -1.0] {
+        let .Some(rhs) = shift_items(s, mut sep, mult, sign) else { continue }
+        round_items(s, mut sep, rhs)
+        cover_items(s, mut sep, rhs)
+    }
+}
+
+/// Writes `sign * (sum of mult[i] * (row_i x + s_i)) = 0` over shifted variables in `sep.items`.
+/// Returns the right-hand side, or `None` when some column has no bound to shift to.
+priv fn shift_items(s: Solver, mut sep: Separator, mult: Vec<(u32, f64)>, sign: f64) -> Option<f64> {
+    sep.items.clear()
+    let rhs: f64 = 0.0
+    // Slacks: s_i = -activity, between -upper and -lower.
+    for e in mult {
+        let i = e.0.to_u64()
+        let c = sign * e.1
+        let lo = sep.row_lower[i]
+        let hi = sep.row_upper[i]
+        if lo == hi {
+            rhs += c * hi
+            continue
+        }
+        let act: f64 = 0.0
+        for k in sep.rows.start[i]..sep.rows.start[i + 1] { act += sep.rows.value[k] * sep.x[sep.rows.index[k].to_u64()] }
+        let at_hi = hi < INF && (lo == -INF || hi - act <= act - lo)
+        // hi = act + z, or lo = act - z.
+        let id = (sep.n + i).to_u32()
+        let whole = sep.row_integral[i]
+        if at_hi {
+            rhs += c * hi
+            sep.items.push(Item { id, shift: .Lower, integer: whole, coef: c, at: std.f64.max(hi - act, 0.0), cap: hi - lo })
+        } else {
+            if lo == -INF { return .None }
+            rhs += c * lo
+            sep.items.push(Item { id, shift: .Upper, integer: whole, coef: -c, at: std.f64.max(act - lo, 0.0), cap: hi - lo })
+        }
+    }
+    // Continuous columns first: variable bounds change the coefficients of integer ones.
+    let extra: Vec<(u32, f64)> = []
+    for c in sep.sum.idx {
+        let j = c.to_u64()
+        if s.p.integer[j] { continue }
+        let a = sign * sep.sum.val[j]
+        if a.abs() < 1e-11 { continue }
+        let lo = s.root_lower[j]
+        let hi = s.root_upper[j]
+        let v = sep.x[j]
+        if lo == hi {
+            rhs -= a * lo
+            continue
+        }
+        let near_lo = v - lo
+        let near_hi = hi - v
+        let shift = if near_lo <= near_hi { Shift.Lower } else { Shift.Upper }
+        let dist = std.f64.min(near_lo, near_hi)
+        if sep.upper_by[j] is .Some(b) {
+            let gap = b.slope * sep.x[b.y.to_u64()] + b.base - v
+            if gap < dist - 1e-6 || (gap <= dist + 1e-6 && a < 0.0) {
+                shift = .VarUpper
+                dist = gap
+            }
+        }
+        if sep.lower_by[j] is .Some(b) {
+            let gap = v - b.slope * sep.x[b.y.to_u64()] - b.base
+            if gap < dist - 1e-6 {
+                shift = .VarLower
+                dist = gap
+            }
+        }
+        if dist == INF { return .None }
+        let at = std.f64.max(dist, 0.0)
+        if shift == .Lower {
+            rhs -= a * lo
+            sep.items.push(Item { id: c, shift, integer: false, coef: a, at, cap: hi - lo })
+        } else if shift == .Upper {
+            rhs -= a * hi
+            sep.items.push(Item { id: c, shift, integer: false, coef: -a, at, cap: hi - lo })
+        } else {
+            let b = (if shift == .VarUpper { sep.upper_by[j] } else { sep.lower_by[j] }) ?? VarBound { y: 0, slope: 0.0, base: 0.0 }
+            rhs -= a * b.base
+            extra.push((b.y, sign * a * b.slope))
+            sep.items.push(Item { id: c, shift, integer: false, coef: if shift == .VarUpper { -a } else { a }, at, cap: INF })
+        }
+    }
+    for e in extra { sep.sum.add(e.0, e.1) }
+    for c in sep.sum.idx {
+        let j = c.to_u64()
+        if !s.p.integer[j] { continue }
+        let a = sign * sep.sum.val[j]
+        if a.abs() < 1e-11 { continue }
+        let lo = s.root_lower[j]
+        let hi = s.root_upper[j]
+        let v = sep.x[j]
+        if lo == hi {
+            rhs -= a * lo
+        } else if v - lo <= hi - v {
+            if lo == -INF { return .None }
+            rhs -= a * lo
+            sep.items.push(Item { id: c, shift: .Lower, integer: true, coef: a, at: std.f64.max(v - lo, 0.0), cap: hi - lo })
+        } else {
+            rhs -= a * hi
+            sep.items.push(Item { id: c, shift: .Upper, integer: true, coef: -a, at: std.f64.max(hi - v, 0.0), cap: hi - lo })
+        }
+    }
+    // The other sign needs the sum as it was.
+    for e in extra { sep.sum.add(e.0, -e.1) }
+    .Some(rhs)
+}
+
+// ---------------------------------------------------------------------------
+// Rounding
+// ---------------------------------------------------------------------------
+
+/// The rounded coefficient of an integer term `a z` when the right-hand side has fraction `f0`.
+@inline priv fn mir(a: f64, f0: f64) -> f64 {
+    let down = (a + 1e-12).floor()
+    down + std.f64.max(a - down - f0, 0.0) / (1.0 - f0)
+}
+
+/// How much the rounded row, scaled by `1 / delta`, is violated per unit of length.
+priv fn mir_efficacy(items: Vec<Item>, rhs: f64, delta: f64) -> f64 {
+    let b = rhs / delta
+    let f0 = b - b.floor()
+    if f0 < 0.01 || f0 > 0.99 || 1.0 / (1.0 - f0) > 1000.0 { return 0.0 }
+    let lhs: f64 = 0.0
+    let norm: f64 = 0.0
+    for t in items {
+        let a = t.coef / delta
+        let c = if t.integer { mir(a, f0) } else if a < 0.0 { a / (1.0 - f0) } else { 0.0 }
+        lhs += c * t.at
+        norm += c * c
+    }
+    if norm < 1e-12 { return 0.0 }
+    (lhs - b.floor()) / norm.sqrt()
+}
+
+/// Tries several scalings, and some terms from their other bound, and keeps the best cut.
+priv fn round_items(s: Solver, mut sep: Separator, rhs0: f64) {
+    let rhs = rhs0
+    let deltas: Vec<f64> = [1.0]
+    let top: f64 = 0.0
+    for t in sep.items {
+        if !t.integer { continue }
+        let a = t.coef.abs()
+        top = std.f64.max(top, a)
+        if t.at > 1e-6 && a > 1e-7 && deltas.len() < 20 && !deltas.contains(a) { deltas.push(a) }
+    }
+    if top == 0.0 { return }
+    deltas.push(top + 1.0)
+    let best: f64 = 0.0
+    let delta: f64 = 0.0
+    for d in deltas {
+        let e = mir_efficacy(sep.items, rhs, d)
+        if e > best {
+            best = e
+            delta = d
+        }
+    }
+    if best < 1e-4 { return }
+    let base = delta
+    for div in [2.0f64, 4.0, 8.0] {
+        let e = mir_efficacy(sep.items, rhs, base / div)
+        if e > best {
+            best = e
+            delta = base / div
+        }
+    }
+    for k in 0..sep.items.len() {
+        let t = sep.items[k]
+        if !t.integer || t.cap == INF || t.at < 1e-6 || t.cap - t.at < 1e-6 { continue }
+        if t.id.to_u64() >= sep.n { continue }
+        sep.items[k] = flipped(t)
+        let e = mir_efficacy(sep.items, rhs - t.coef * t.cap, delta)
+        if e > best {
+            best = e
+            rhs -= t.coef * t.cap
+        } else { sep.items[k] = t }
+    }
+    let b = rhs / delta
+    let f0 = b - b.floor()
+    for t in mut sep.items {
+        let a = t.coef / delta
+        t.coef = if t.integer { mir(a, f0) } else if a < 0.0 { a / (1.0 - f0) } else { 0.0 }
+    }
+    emit(s, mut sep, b.floor())
+    // Leave the items as they were for the next kind of cut.
+    for t in mut sep.items { t.coef = 0.0 }
+}
+
+/// The same term measured from its other bound.
+priv fn flipped(t: Item) -> Item {
+    Item { shift: if t.shift == .Lower { .Upper } else { .Lower }, coef: -t.coef, at: t.cap - t.at, ..t }
+}
+
+/// Translates `items <= rhs` back to the columns and stores it if it cuts off the LP point.
+priv fn emit(s: Solver, mut sep: Separator, rhs0: f64) {
+    let rhs = rhs0
+    sep.out.clear()
+    for t in sep.items {
+        let c = t.coef
+        if c == 0.0 { continue }
+        let j = t.id.to_u64()
+        if j >= sep.n {
+            // z = hi - row x, or row x - lo.
+            let i = j - sep.n
+            let up = t.shift == .Lower
+            rhs -= if up { c * sep.row_upper[i] } else { -(c * sep.row_lower[i]) }
+            let by = if up { -c } else { c }
+            for k in sep.rows.start[i]..sep.rows.start[i + 1] { sep.out.add(sep.rows.index[k], by * sep.rows.value[k]) }
+        } else if t.shift == .Lower {
+            rhs += c * s.root_lower[j]
+            sep.out.add(t.id, c)
+        } else if t.shift == .Upper {
+            rhs -= c * s.root_upper[j]
+            sep.out.add(t.id, -c)
+        } else {
+            let up = t.shift == .VarUpper
+            let b = (if up { sep.upper_by[j] } else { sep.lower_by[j] }) ?? VarBound { y: 0, slope: 0.0, base: 0.0 }
+            let by = if up { c } else { -c }
+            // z = slope y + base - x, or the negative.
+            rhs -= by * b.base
+            sep.out.add(b.y, by * b.slope)
+            sep.out.add(t.id, -by)
+        }
+    }
+    let top: f64 = 0.0
+    for i in sep.out.idx { top = std.f64.max(top, sep.out.val[i.to_u64()].abs()) }
+    if top < 1e-9 { return }
+    // Drop coefficients too small to trust, relaxing the right-hand side to stay valid.
+    let cut = Cut { index: [], value: [], rhs: 0.0, efficacy: 0.0 }
+    let norm: f64 = 0.0
+    let act: f64 = 0.0
+    let least: f64 = INF
+    for i in sep.out.idx {
+        let j = i.to_u64()
+        let c = sep.out.val[j]
+        if c.abs() < 1e-6 * top || c.abs() < 1e-9 {
+            if c.abs() < 1e-30 { continue }
+            let bound = if c > 0.0 { s.root_lower[j] } else { s.root_upper[j] }
+            if bound.is_infinite() { return }
+            rhs -= c * bound
+            continue
+        }
+        cut.index.push(i)
+        cut.value.push(c)
+        norm += c * c
+        act += c * sep.x[j]
+        least = std.f64.min(least, c.abs())
+    }
+    if cut.index.len() == 0 || cut.index.len() > 1000 + sep.n / 5 || top > 1e6 * least { return }
+    norm = norm.sqrt()
+    cut.rhs = rhs + 1e-9 * std.f64.max(1.0, rhs.abs())
+    if s.p.has_whole(cut) && (rhs - rhs.round()).abs() < 1e-7 { cut.rhs = rhs.round() }
+    cut.efficacy = (act - cut.rhs) / norm
+    if cut.efficacy < 1e-3 || act - cut.rhs < 1e-5 { return }
+    // Powers of two keep the numbers exact.
+    let scale: f64 = 1.0
+    while top * scale > 1024.0 { scale *= 0.5 }
+    while top * scale < 0.5 { scale *= 2.0 }
+    if scale != 1.0 {
+        for v in mut cut.value { v *= scale }
+        cut.rhs *= scale
+    }
+    sep.cuts.push(move cut)
+}
+
+/// Whether the cut has whole coefficients on integer columns only.
+priv fn linsolve.lp.Problem.has_whole(p: linsolve.lp.Problem, c: Cut) -> bool {
+    for k in 0..c.index.len() { if !p.integer[c.index[k].to_u64()] || c.value[k] != c.value[k].round() { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Covers
+// ---------------------------------------------------------------------------
+
+/// Separates a lifted cover inequality (Letchford and Souli, 2019) from a row whose integer terms are
+/// binary once its continuous terms are relaxed away.
+priv fn cover_items(s: Solver, mut sep: Separator, rhs0: f64) {
+    // `round_items` zeroes the coefficients when it finds a cut; the row has then had its turn.
+    let rhs = rhs0
+    let used = false
+    for k in 0..sep.items.len() {
+        let t = sep.items[k]
+        if t.coef != 0.0 { used = true }
+        if t.integer && t.cap == 1.0 {
+            if t.coef < 0.0 {
+                rhs -= t.coef
+                sep.items[k] = flipped(t)
+            }
+        } else if t.coef < 0.0 {
+            if t.cap == INF { return }
+            rhs -= t.coef * t.cap
+            sep.items[k].coef = 0.0
+        } else { sep.items[k].coef = 0.0 }
+    }
+    if !used || rhs < 1e-6 { return }
+    let list: Vec<(f64, f64, u64)> = []
+    for k in 0..sep.items.len() { if sep.items[k].coef > 0.0 { list.push((sep.items[k].at, sep.items[k].coef, k)) } }
+    list.sort_by { (a: (f64, f64, u64), b: (f64, f64, u64)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.2.cmp(b.2) } }
+    let weight: f64 = 0.0
+    let tol = 1e-6 * std.f64.max(1.0, rhs)
+    let cover: Vec<u64> = []
+    for e in list {
+        if weight > rhs + tol { break }
+        weight += e.1
+        cover.push(e.2)
+    }
+    if weight <= rhs + tol { return }
+    // Drop members the cover does not need, least fractional first.
+    let k = cover.len()
+    while k > 0 {
+        k -= 1
+        let a = sep.items[cover[k]].coef
+        if weight - a > rhs + tol {
+            weight -= a
+            let _ = cover.remove(k) ?? 0
+        }
+    }
+    let count = cover.len()
+    if count < 2 { return }
+    let size: Vec<f64> = [sep.items[c].coef for c in cover]
+    size.sort_by { (a: f64, b: f64) -> Ordering => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+    // The level that uses up the excess weight when the largest members are cut down to it.
+    let level = size[0]
+    let excess = weight - rhs
+    for i in 1..count {
+        let drop = (level - size[i]) * i.to_f64()
+        if drop < excess {
+            level = size[i]
+            excess -= drop
+        } else {
+            level -= excess / i.to_f64()
+            excess = 0.0
+            break
+        }
+    }
+    if excess > 0.0 { level = rhs / count.to_f64() }
+    let steps: Vec<f64> = []
+    let large: u64 = 0
+    let sum: f64 = 0.0
+    for a in size {
+        sum += std.f64.min(a, level)
+        steps.push(sum)
+        if a > level + tol { large += 1 }
+    }
+    let in_cover: Vec<bool> = Vec.filled(sep.items.len(), false)
+    for c in cover { in_cover[c] = true }
+    for i in 0..sep.items.len() {
+        let a = sep.items[i].coef
+        if a <= 0.0 { continue }
+        if in_cover[i] && a <= level + tol {
+            sep.items[i].coef = 1.0
+            continue
+        }
+        let ratio = a / level
+        let h = (ratio + 0.5).floor()
+        let extra: f64 = if h != 0.0 && (ratio - h).abs() * std.f64.max(1.0, level) <= 1e-9 && h <= large.to_f64() - 1.0 { 0.5 } else { 0.0 }
+        let at = std.f64.max(h - 1.0, 0.0).to_u64()
+        while at < count && a > steps[at] + tol { at += 1 }
+        sep.items[i].coef = at.to_f64() + extra
+    }
+    emit(s, mut sep, count.to_f64() - 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------
+
+/// The most effective cuts, skipping those nearly parallel to one already chosen.
+priv fn choose_cuts(mut cuts: Vec<Cut>, most: u64) -> Vec<Cut> {
+    cuts.sort_by { (a: Cut, b: Cut) -> Ordering => if a.efficacy > b.efficacy { .Less } else if a.efficacy < b.efficacy { .Greater } else { a.index.len().cmp(b.index.len()) } }
+    let out: Vec<Cut> = []
+    let width: u64 = 0
+    for c in cuts { for j in c.index { width = std.num.max(width, j.to_u64() + 1) } }
+    let dense: Vec<f64> = Vec.filled(width, 0.0)
+    let norms: Vec<f64> = []
+    let all: Vec<Cut> = std.mem.take(mut cuts)
+    for c in move all {
+        if out.len() >= most { break }
+        if out.len() > 0 && c.efficacy < 0.05 * out[0].efficacy { break }
+        let norm: f64 = 0.0
+        for k in 0..c.index.len() {
+            dense[c.index[k].to_u64()] = c.value[k]
+            norm += c.value[k] * c.value[k]
+        }
+        norm = norm.sqrt()
+        let fresh = for q in 0..out.len() {
+            let dot: f64 = 0.0
+            for k in 0..out[q].index.len() { dot += dense[out[q].index[k].to_u64()] * out[q].value[k] }
+            if dot > 0.7 * norm * norms[q] { break false }
+        } else { true }
+        for j in c.index { dense[j.to_u64()] = 0.0 }
+        if fresh {
+            norms.push(norm)
+            out.push(move c)
+        }
+    }
+    out
+}

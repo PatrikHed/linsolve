@@ -1,0 +1,178 @@
+/// Variables, linear expressions and constraints.
+namespace linsolve
+
+/// A decision variable of one `Model`. Copy it freely; the model owns the data.
+@derive(Copy, Eq, Hash, Show) pub struct Var { pub index: u32 }
+
+/// A coefficient times a variable, as in `3 x`.
+@derive(Copy, Show) pub struct Term { pub x: Var, pub coef: f64 }
+
+/// A linear expression: a sum of terms and a constant. A variable may appear more than once.
+@derive(Show) pub struct Expr {
+    pub terms: Vec<Term>
+    pub constant: f64 = 0.0
+}
+
+/// `lower <= expr <= upper`, where `expr` has no constant left.
+pub struct Constraint {
+    pub expr: Expr
+    pub lower: f64
+    pub upper: f64
+}
+
+/// Anything linear: a `Var`, a `Term`, an `Expr`, or a plain `f64`.
+pub trait Linear {
+    /// Adds `scale` times this value to `out`.
+    fn add_into(v: Self, mut out: Expr, scale: f64)
+}
+
+impl Linear for Var {
+    fn add_into(v: Var, mut out: Expr, scale: f64) { out.terms.push(Term { x: v, coef: scale }) }
+}
+impl Linear for Term {
+    fn add_into(v: Term, mut out: Expr, scale: f64) { out.terms.push(Term { x: v.x, coef: v.coef * scale }) }
+}
+impl Linear for Expr {
+    fn add_into(v: Expr, mut out: Expr, scale: f64) {
+        for t in v.terms { out.terms.push(Term { x: t.x, coef: t.coef * scale }) }
+        out.constant += v.constant * scale
+    }
+}
+impl Linear for f64 {
+    fn add_into(v: f64, mut out: Expr, scale: f64) { out.constant += v * scale }
+}
+
+// ---------------------------------------------------------------------------
+// Building sums
+// ---------------------------------------------------------------------------
+
+/// The expression zero, to add to in a loop.
+pub fn Expr.new() -> Expr { Expr { terms: [] } }
+
+/// `v` as an expression.
+pub fn expr<T: Linear>(v: T) -> Expr {
+    let out = Expr.new()
+    v.add_into(mut out, 1.0)
+    out
+}
+
+/// The sum of many variables, terms or expressions:
+/// `linsolve.sum([x[i].times(cost[i]) for i in 0..n])`.
+pub fn sum<T: Linear>(items: [T]) -> Expr {
+    let out = Expr { terms: Vec.with_capacity(items.len()) }
+    for v in items { v.add_into(mut out, 1.0) }
+    out
+}
+
+/// The sum of `f(0)` to `f(n - 1)`: `linsolve.sum_over(n) { i => x[i].times(cost[i]) }`.
+pub fn sum_over<T: Linear>(n: u64, f: u64 -> T) -> Expr {
+    let out = Expr { terms: Vec.with_capacity(n) }
+    for i in 0..n { f(i).add_into(mut out, 1.0) }
+    out
+}
+
+/// `coefs[0] x[0] + coefs[1] x[1] + ...` for two lists of the same length.
+pub fn dot(coefs: [f64], x: [Var]) -> Expr requires coefs.len() == x.len() {
+    let out = Expr { terms: Vec.with_capacity(x.len()) }
+    for i in 0..x.len() { out.terms.push(Term { x: x[i], coef: coefs[i] }) }
+    out
+}
+
+/// Adds `v` in place.
+pub fn Expr.add<T: Linear>(mut e: Expr, v: T) { v.add_into(mut e, 1.0) }
+
+/// Adds `coef * x` in place.
+pub fn Expr.add_term(mut e: Expr, x: Var, coef: f64) { e.terms.push(Term { x, coef }) }
+
+// ---------------------------------------------------------------------------
+// Arithmetic
+// ---------------------------------------------------------------------------
+
+/// `c v`.
+pub fn Var.times(v: Var, c: f64) -> Term { Term { x: v, coef: c } }
+/// `v + other`.
+pub fn Var.plus<T: Linear>(v: Var, other: T) -> Expr { combine(v, other, 1.0) }
+/// `v - other`.
+pub fn Var.minus<T: Linear>(v: Var, other: T) -> Expr { combine(v, other, -1.0) }
+
+/// `c t`.
+pub fn Term.times(t: Term, c: f64) -> Term { Term { x: t.x, coef: t.coef * c } }
+/// `t + other`.
+pub fn Term.plus<T: Linear>(t: Term, other: T) -> Expr { combine(t, other, 1.0) }
+/// `t - other`.
+pub fn Term.minus<T: Linear>(t: Term, other: T) -> Expr { combine(t, other, -1.0) }
+
+/// `c e`.
+pub fn Expr.times(move e: Expr, c: f64) -> Expr {
+    for t in mut e.terms { t.coef *= c }
+    e.constant *= c
+    e
+}
+/// `e + other`.
+pub fn Expr.plus<T: Linear>(move e: Expr, other: T) -> Expr {
+    other.add_into(mut e, 1.0)
+    e
+}
+/// `e - other`.
+pub fn Expr.minus<T: Linear>(move e: Expr, other: T) -> Expr {
+    other.add_into(mut e, -1.0)
+    e
+}
+
+priv fn combine<A: Linear, B: Linear>(a: A, b: B, scale: f64) -> Expr {
+    let out = Expr.new()
+    a.add_into(mut out, 1.0)
+    b.add_into(mut out, scale)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Comparisons
+// ---------------------------------------------------------------------------
+
+/// `lower <= e <= upper`.
+pub fn Expr.between(move e: Expr, lower: f64, upper: f64) -> Constraint {
+    let c = e.constant
+    e.constant = 0.0
+    Constraint { expr: move e, lower: lower - c, upper: upper - c }
+}
+/// `e <= rhs`.
+pub fn Expr.le(move e: Expr, rhs: f64) -> Constraint { between(move e, -INF, rhs) }
+/// `e >= rhs`.
+pub fn Expr.ge(move e: Expr, rhs: f64) -> Constraint { between(move e, rhs, INF) }
+/// `e == rhs`.
+pub fn Expr.equals(move e: Expr, rhs: f64) -> Constraint { between(move e, rhs, rhs) }
+/// `e <= rhs` for a linear right-hand side.
+pub fn Expr.le_expr<T: Linear>(move e: Expr, rhs: T) -> Constraint { Expr.le(Expr.minus(move e, rhs), 0.0) }
+/// `e >= rhs` for a linear right-hand side.
+pub fn Expr.ge_expr<T: Linear>(move e: Expr, rhs: T) -> Constraint { Expr.ge(Expr.minus(move e, rhs), 0.0) }
+/// `e == rhs` for a linear right-hand side.
+pub fn Expr.equals_expr<T: Linear>(move e: Expr, rhs: T) -> Constraint { Expr.equals(Expr.minus(move e, rhs), 0.0) }
+
+/// `v <= rhs`, as a constraint. A bound on the variable itself is cheaper.
+pub fn Var.le(v: Var, rhs: f64) -> Constraint { Expr.le(expr(v), rhs) }
+/// `v >= rhs`, as a constraint.
+pub fn Var.ge(v: Var, rhs: f64) -> Constraint { Expr.ge(expr(v), rhs) }
+/// `v == rhs`, as a constraint.
+pub fn Var.equals(v: Var, rhs: f64) -> Constraint { Expr.equals(expr(v), rhs) }
+/// `v <= rhs` for a linear right-hand side.
+pub fn Var.le_expr<T: Linear>(v: Var, rhs: T) -> Constraint { Expr.le_expr(expr(v), rhs) }
+/// `v >= rhs` for a linear right-hand side.
+pub fn Var.ge_expr<T: Linear>(v: Var, rhs: T) -> Constraint { Expr.ge_expr(expr(v), rhs) }
+/// `v == rhs` for a linear right-hand side.
+pub fn Var.equals_expr<T: Linear>(v: Var, rhs: T) -> Constraint { Expr.equals_expr(expr(v), rhs) }
+
+/// `t <= rhs`.
+pub fn Term.le(t: Term, rhs: f64) -> Constraint { Expr.le(expr(t), rhs) }
+/// `t >= rhs`.
+pub fn Term.ge(t: Term, rhs: f64) -> Constraint { Expr.ge(expr(t), rhs) }
+/// `t == rhs`.
+pub fn Term.equals(t: Term, rhs: f64) -> Constraint { Expr.equals(expr(t), rhs) }
+/// `t <= rhs` for a linear right-hand side.
+pub fn Term.le_expr<T: Linear>(t: Term, rhs: T) -> Constraint { Expr.le_expr(expr(t), rhs) }
+/// `t >= rhs` for a linear right-hand side.
+pub fn Term.ge_expr<T: Linear>(t: Term, rhs: T) -> Constraint { Expr.ge_expr(expr(t), rhs) }
+/// `t == rhs` for a linear right-hand side.
+pub fn Term.equals_expr<T: Linear>(t: Term, rhs: T) -> Constraint { Expr.equals_expr(expr(t), rhs) }
+
+priv fn between(move e: Expr, lower: f64, upper: f64) -> Constraint { Expr.between(move e, lower, upper) }

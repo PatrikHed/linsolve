@@ -1,0 +1,233 @@
+/// Random small problems, checked against trying every integer point.
+namespace linsolve.mip
+
+/// Deterministic test noise: xorshift64*.
+@derive(Copy) priv struct Noise { pub s: u64 }
+@overflow(wrap) priv fn Noise.next(mut r: Noise) -> u64 {
+    r.s = r.s ^ (r.s >> 12)
+    r.s = r.s ^ (r.s << 25)
+    r.s = r.s ^ (r.s >> 27)
+    (r.s * 2685821657736338717) >> 8
+}
+/// A whole number from `lo` to `hi`.
+priv fn Noise.whole(mut r: Noise, lo: i64, hi: i64) -> f64 { (lo + (r.next() % (hi - lo + 1).to_u64()).to_i64()).to_f64() }
+
+/// A problem with `n` columns, the first `ints` of them integer in small boxes.
+priv fn random_problem(mut r: Noise, n: u64, ints: u64, m: u64) -> linsolve.lp.Problem {
+    let p = linsolve.lp.Problem.new()
+    let scale: f64 = if r.next() % 3 == 0 { 0.5 } else { 1.0 }
+    for j in 0..n {
+        for i in 0..m {
+            if r.next() % 100 >= 60 { continue }
+            let a = r.whole(-6, 9) * scale
+            if a != 0.0 { p.cols.push(i.to_u32(), a) }
+        }
+        p.cols.finish_vector()
+        p.cost.push(r.whole(-9, 9))
+        let lo = r.whole(-2, 0)
+        p.lower.push(lo)
+        p.upper.push(lo + r.whole(0, 3))
+        p.integer.push(j < ints)
+    }
+    for _ in 0..m {
+        let b = r.whole(-4, 14)
+        match r.next() % 6 {
+            0 => {
+                p.row_lower.push(b)
+                p.row_upper.push(b)
+            }
+            1 => {
+                p.row_lower.push(b - 6.0)
+                p.row_upper.push(b)
+            }
+            2 => {
+                p.row_lower.push(b - 8.0)
+                p.row_upper.push(INF)
+            }
+            _ => {
+                p.row_lower.push(-INF)
+                p.row_upper.push(b)
+            }
+        }
+    }
+    p
+}
+
+/// The best objective over all integer points, `INF` when there is none.
+priv fn try_all(p: linsolve.lp.Problem, ints: u64) -> f64 {
+    let n = p.col_count()
+    let best = INF
+    let x = p.lower.clone()
+    let lp = linsolve.lp.Simplex.new(p)
+    while true {
+        if ints == n {
+            if p.violation(x) <= 1e-9 { best = std.f64.min(best, p.objective(x)) }
+        } else {
+            for j in 0..ints { lp.set_bounds(j, x[j], x[j]) }
+            if lp.solve() == .Optimal { best = std.f64.min(best, lp.objective() + p.offset) }
+        }
+        let j: u64 = 0
+        while j < ints {
+            x[j] += 1.0
+            if x[j] <= p.upper[j] { break }
+            x[j] = p.lower[j]
+            j += 1
+        }
+        if j == ints { break }
+    }
+    best
+}
+
+priv fn agrees(p: linsolve.lp.Problem, ints: u64) -> bool {
+    let want = try_all(p, ints)
+    let r = solve(p, [], .{ rel_gap: 0.0 })
+    if want == INF { return r.status == .Infeasible && r.x.len() == 0 }
+    r.status == .Optimal && (r.objective - want).abs() <= 1e-5 && p.violation(r.x) <= 1e-5 && p.integer_gap(r.x) <= 1e-5 && (p.objective(r.x) - want).abs() <= 1e-5 && r.bound <= want + 1e-5
+}
+
+test "whole-number problems match trying every point" (seed: u64) {
+    let r = Noise { s: seed | 1 }
+    for round in 0..150u64 {
+        let p = random_problem(mut r, 6, 6, 1 + round % 5)
+        assert agrees(p, 6)
+    }
+}
+
+test "mixed problems match trying every point" (seed: u64) {
+    let r = Noise { s: seed | 1 }
+    for round in 0..60u64 {
+        let p = random_problem(mut r, 7, 4, 1 + round % 6)
+        assert agrees(p, 4)
+    }
+}
+
+/// Splitting `m` sets of numbers evenly with one choice of columns: tiny, but it needs thousands of
+/// nodes, so the workers do get to share a tree.
+priv fn market_split(mut r: Noise, n: u64, m: u64) -> linsolve.lp.Problem {
+    let p = linsolve.lp.Problem.new()
+    let half: Vec<f64> = Vec.filled(m, 0.0)
+    for _ in 0..n {
+        for i in 0..m {
+            let a = r.whole(1, 99)
+            half[i] += a
+            p.cols.push(i.to_u32(), a)
+        }
+        p.cols.finish_vector()
+        p.cost.push(0.0)
+        p.lower.push(0.0)
+        p.upper.push(1.0)
+        p.integer.push(true)
+    }
+    for i in 0..m {
+        for a in [1.0f64, -1.0] {
+            p.cols.push(i.to_u32(), a)
+            p.cols.finish_vector()
+            p.cost.push(1.0)
+            p.lower.push(0.0)
+            p.upper.push(INF)
+            p.integer.push(false)
+        }
+        let b = (half[i] / 2.0).floor()
+        p.row_lower.push(b)
+        p.row_upper.push(b)
+    }
+    p
+}
+
+test "several workers find what one finds, and always the same way" (seed: u64) {
+    let r = Noise { s: seed * 104_729 + 7 }
+    let p = market_split(mut r, 18, 3)
+    provide { std.tasks.PoolTasks } {
+        let one = solve(p, [], .{ rel_gap: 0.0 })
+        let many = solve_parallel(p, [], .{ rel_gap: 0.0 })
+        assert one.status == .Optimal && many.status == .Optimal
+        assert (one.objective - many.objective).abs() <= 1e-5
+        assert p.violation(many.x) <= 1e-5
+        let again = solve_parallel(p, [], .{ rel_gap: 0.0 })
+        assert again.nodes == many.nodes && again.iterations == many.iterations
+    }
+}
+
+/// Ends the column whose entries were pushed last.
+priv fn add_binary(mut p: linsolve.lp.Problem, cost: f64) {
+    p.cols.finish_vector()
+    p.cost.push(cost)
+    p.lower.push(0.0)
+    p.upper.push(1.0)
+    p.integer.push(true)
+}
+
+/// `clubs` clubs of three teams, each playing on one of four days; a day with two teams of a club is
+/// a pair. The LP sees one and a half pairs in each club, and there is room for one.
+priv fn club_days(clubs: u64) -> linsolve.lp.Problem {
+    let p = linsolve.lp.Problem.new()
+    for c in 0..clubs {
+        // Rows 7c to 7c + 3: 2 pair <= teams present; then one row for each team's days.
+        for d in 0..4u64 {
+            for t in 0..3u64 {
+                p.cols.push((7 * c + d).to_u32(), -1.0)
+                p.cols.push((7 * c + 4 + t).to_u32(), 1.0)
+                add_binary(mut p, 0.0)
+            }
+            p.cols.push((7 * c + d).to_u32(), 2.0)
+            add_binary(mut p, -1.0)
+        }
+        for i in 0..7u64 {
+            p.row_lower.push(-INF)
+            p.row_upper.push(if i < 4 { 0.0 } else { 1.0 })
+        }
+    }
+    p
+}
+
+test "zero-half cuts find the odd sum of each club" {
+    let s = begin(club_days(3), .{})
+    s.commit()
+    assert s.solve_lp(std.u64.MAX) == .Optimal
+    assert (s.lp_objective() + 4.5).abs() < 1e-6
+    let sep = separator_for(s)
+    // Every team a quarter on each day: only the sum of all seven rows of a club cuts this off.
+    sep.x = [if j % 4 == 3 { 0.375 } else { 0.25 } for j in 0..48u64]
+    separate_parity(mut s, mut sep)
+    // Each club gets the cut that says "at most one pair".
+    for c in 0..3u64 {
+        let found = for cut in sep.cuts {
+            let pairs: u64 = 0
+            for k in 0..cut.index.len() {
+                let j = cut.index[k].to_u64()
+                if j / 16 == c && j % 4 == 3 && cut.value[k] == 1.0 { pairs += 1 }
+            }
+            if pairs == 4 && cut.index.len() == 4 && cut.rhs == 1.0 { break true }
+        } else { false }
+        assert found
+    }
+}
+
+test "a continuous column between whole limits becomes whole" {
+    // y - 2 x <= 0 and y + z <= 4, with only x and z integer.
+    let p = linsolve.lp.Problem.new()
+    let entries: Vec<Vec<(u32, f64)>> = [[(0, -2.0)], [(0, 1.0), (1, 1.0)], [(1, 1.0)]]
+    for column in entries {
+        for e in column { p.cols.push(e.0, e.1) }
+        p.cols.finish_vector()
+        p.lower.push(0.0)
+        p.upper.push(3.0)
+    }
+    p.cost = [1.0, -1.0, -1.5]
+    p.integer = [true, false, true]
+    p.row_lower = [-INF, -INF]
+    p.row_upper = [0.0, 4.0]
+    let q = presolve(p)
+    let seen = false
+    for k in 0..q.origin.len() {
+        if q.origin[k] == 1 {
+            seen = true
+            assert q.p.integer[k]
+        }
+    }
+    assert seen
+    // One row that is not whole is enough to leave it alone.
+    p.row_upper = [0.5, 4.0]
+    let q = presolve(p)
+    for k in 0..q.origin.len() { if q.origin[k] == 1 { assert !q.p.integer[k] } }
+}

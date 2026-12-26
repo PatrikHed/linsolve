@@ -1,0 +1,67 @@
+/// The matrix form of a model: minimise `cost * x + offset` subject to row and column bounds.
+namespace linsolve.lp
+
+pub const INF: f64 = std.f64.INFINITY
+
+/// `row_lower <= A x <= row_upper`, `lower <= x <= upper`, some `x` integer. Always a minimisation.
+pub struct Problem {
+    /// `A` by columns.
+    pub cols: Sparse
+    pub cost: Vec<f64>
+    pub lower: Vec<f64>
+    pub upper: Vec<f64>
+    pub integer: Vec<bool>
+    pub row_lower: Vec<f64>
+    pub row_upper: Vec<f64>
+    pub offset: f64
+}
+
+pub fn Problem.new() -> Problem {
+    Problem { cols: Sparse.new(), cost: [], lower: [], upper: [], integer: [], row_lower: [], row_upper: [], offset: 0.0 }
+}
+
+pub fn Problem.col_count(p: Problem) -> u64 { p.cost.len() }
+pub fn Problem.row_count(p: Problem) -> u64 { p.row_lower.len() }
+
+/// Whether any column must be integer.
+pub fn Problem.has_integers(p: Problem) -> bool { p.integer.contains(true) }
+
+/// The objective at `x`, offset included.
+pub fn Problem.objective(p: Problem, x: [f64]) -> f64 {
+    let sum = p.offset
+    for j in 0..p.cost.len() { sum += p.cost[j] * x[j] }
+    sum
+}
+
+/// `A x`.
+pub fn Problem.activity(p: Problem, x: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(p.row_lower.len(), 0.0)
+    for j in 0..p.cost.len() {
+        let v = x[j]
+        if v == 0.0 { continue }
+        for k in p.cols.start[j]..p.cols.start[j + 1] { out[p.cols.index[k].to_u64()] += v * p.cols.value[k] }
+    }
+    out
+}
+
+/// How far `x` is outside its bounds and rows, at worst. Integrality is `integer_gap`.
+pub fn Problem.violation(p: Problem, x: [f64]) -> f64 {
+    let worst: f64 = 0.0
+    for j in 0..p.cost.len() {
+        worst = std.f64.max(worst, std.f64.max(p.lower[j] - x[j], x[j] - p.upper[j]))
+    }
+    let act = p.activity(x)
+    for i in 0..act.len() {
+        worst = std.f64.max(worst, std.f64.max(p.row_lower[i] - act[i], act[i] - p.row_upper[i]))
+    }
+    worst
+}
+
+/// The largest distance of an integer column from an integer.
+pub fn Problem.integer_gap(p: Problem, x: [f64]) -> f64 {
+    let worst: f64 = 0.0
+    for j in 0..p.cost.len() {
+        if p.integer[j] { worst = std.f64.max(worst, (x[j] - x[j].round()).abs()) }
+    }
+    worst
+}
