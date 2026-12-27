@@ -32,6 +32,16 @@ pub struct Simplex {
     /// The scaled matrix by columns and by rows.
     pub a: Sparse
     pub ar: Sparse
+    /// Each row of `ar` starts with the columns that can move, up to `movable[i]`. `split_rows` sets
+    /// this up and `exchange` keeps it so. The other two say where an entry of `a` is in `ar`, and
+    /// the other way round.
+    pub movable: Vec<u64>
+    pub in_rows: Vec<u32>
+    pub in_cols: Vec<u32>
+    /// Which way each variable can go: 1 for up, -1 for down, 0 for not at all. Kept up like
+    /// `movable`. Free ones, which can go both ways, count as 0 and are in `free`.
+    pub side: Vec<f64>
+    pub free: Vec<u32>
     /// `x = scale * scaled x`, for columns and then slacks.
     pub scale: Vec<f64>
     /// Scaled costs: as given, and as currently perturbed or shifted.
@@ -46,12 +56,21 @@ pub struct Simplex {
     /// The basic variable of each slot.
     pub head: Vec<u32>
     pub factor: Factor
+    /// Values and bounds of the basic variables by slot, while the dual simplex runs. It leaves `x`
+    /// behind until it calls `store_basics`.
+    pub x_basic: Vec<f64>
+    pub lower_basic: Vec<f64>
+    pub upper_basic: Vec<f64>
     /// Dual steepest edge weight and squared primal infeasibility of each slot.
     pub weight: Vec<f64>
     pub infeas: Vec<f64>
     /// The slots that may be infeasible, and whether each slot is on the list.
     pub suspects: Vec<u32>
     pub suspected: Vec<bool>
+    /// Whether the list has fallen behind, so that the next row is to be found among all slots.
+    pub scan_all: bool
+    /// Whether `infeas` does not know of the last flips yet.
+    pub stale_gaps: bool
     /// Devex weights of nonbasic variables, for the primal simplex.
     pub devex: Vec<f64>
     pub noise: Vec<f64>
@@ -70,6 +89,7 @@ pub struct Simplex {
     pub cand: Vec<u32>
     pub cand_a: Vec<f64>
     pub cand_d: Vec<f64>
+    pub cand_count: u64
     pub groups: Vec<u64>
     pub group_max: Vec<f64>
     /// Whether `cost` differs from `true_cost`.
@@ -205,6 +225,15 @@ priv fn build(p: Problem, move col: Vec<f64>, move row: Vec<f64>) -> Simplex {
         for k in a.start[j]..a.start[j + 1] { a.value[k] *= col[j] * row[a.index[k].to_u64()] }
     }
     let ar = a.transpose(m)
+    let in_rows: Vec<u32> = Vec.filled(a.nonzeros(), 0)
+    let in_cols: Vec<u32> = Vec.filled(a.nonzeros(), 0)
+    let at = ar.start.clone()
+    for k in 0..a.nonzeros() {
+        let i = a.index[k].to_u64()
+        in_rows[k] = at[i].to_u32()
+        in_cols[at[i]] = k.to_u32()
+        at[i] += 1
+    }
     let scale: Vec<f64> = move col
     for i in 0..m { scale.push(1.0 / row[i]) }
     let cost: Vec<f64> = Vec.filled(nn, 0.0)
@@ -222,6 +251,11 @@ priv fn build(p: Problem, move col: Vec<f64>, move row: Vec<f64>) -> Simplex {
         m
         a: move a
         ar: move ar
+        movable: Vec.filled(m, 0)
+        in_rows: move in_rows
+        in_cols: move in_cols
+        side: Vec.filled(nn, 0.0)
+        free: []
         scale: move scale
         true_cost: cost.clone()
         cost: move cost
@@ -232,10 +266,15 @@ priv fn build(p: Problem, move col: Vec<f64>, move row: Vec<f64>) -> Simplex {
         state: Vec.filled(nn, AT_LOWER)
         head: [(n + i).to_u32() for i in 0..m]
         factor: Factor.new(m)
+        x_basic: Vec.filled(m, 0.0)
+        lower_basic: Vec.filled(m, 0.0)
+        upper_basic: Vec.filled(m, 0.0)
         weight: Vec.filled(m, 1.0)
         infeas: Vec.filled(m, 0.0)
         suspects: []
         suspected: Vec.filled(m, false)
+        scan_all: false
+        stale_gaps: false
         devex: Vec.filled(nn, 1.0)
         noise: move noise
         rho: SVec.new(m)
@@ -247,9 +286,10 @@ priv fn build(p: Problem, move col: Vec<f64>, move row: Vec<f64>) -> Simplex {
         dens_row: 0.05
         dens_aq: 0.05
         dens_tau: 0.05
-        cand: []
-        cand_a: []
-        cand_d: []
+        cand: Vec.filled(nn, 0)
+        cand_a: Vec.filled(nn, 0.0)
+        cand_d: Vec.filled(nn, 0.0)
+        cand_count: 0
         groups: []
         group_max: []
         shifted: false
@@ -448,6 +488,7 @@ pub fn Simplex.refactor(mut s: Simplex) {
         s.weight[r] = if w > 0.0 { w } else { 1.0 }
     }
     for v in s.factor.dropped { s.rest(v.to_u64()) }
+    if s.factor.dropped.len() > 0 { s.split_rows() }
     for v in old { s.row.val[v.to_u64()] = 0.0 }
 }
 
@@ -490,27 +531,48 @@ priv fn Simplex.refine(mut s: Simplex) {
     s.tau.clear()
 }
 
-/// Recomputes every reduced cost from `cost`.
-pub fn Simplex.compute_dual(mut s: Simplex) {
+/// Whether every row adds up with the values there are, relative to the largest of its terms.
+pub fn Simplex.adds_up(s: Simplex, tol: f64) -> bool {
+    for i in 0..s.m {
+        let (from, to) = (s.ar.start[i], s.ar.start[i + 1])
+        let sum = (s.x[s.n + i] + dot(s.ar.index[from..to], s.ar.value[from..to], s.x)).abs()
+        if sum <= tol { continue }
+        let size = s.x[s.n + i].abs()
+        for k in from..to { size = std.f64.max(size, (s.ar.value[k] * s.x[s.ar.index[k].to_u64()]).abs()) }
+        if sum > tol * size { return false }
+    }
+    true
+}
+
+/// Recomputes every reduced cost from `cost`. Returns the largest one a basic column would have had,
+/// relative to its cost; those are zero but for the errors of the factors.
+pub fn Simplex.compute_dual(mut s: Simplex) -> f64 {
+    let worst: f64 = 0.0
     s.tau.clear()
     for r in 0..s.m { s.tau.val[r] = s.cost[s.head[r].to_u64()] }
     s.tau.packed = false
     s.factor.btran(mut s.tau, 1.0, false)
     for j in 0..s.n {
-        if s.state[j] == BASIC {
-            s.d[j] = 0.0
-            continue
-        }
         let v = s.cost[j]
         for k in s.a.start[j]..s.a.start[j + 1] { v -= s.a.value[k] * s.tau.val[s.a.index[k].to_u64()] }
+        if s.state[j] == BASIC {
+            worst = std.f64.max(worst, v.abs() / (1.0 + s.cost[j].abs()))
+            v = 0.0
+        }
         s.d[j] = v
     }
     for i in 0..s.m {
         let j = s.n + i
-        s.d[j] = if s.state[j] == BASIC { 0.0 } else { s.cost[j] - s.tau.val[i] }
+        let v = s.cost[j] - s.tau.val[i]
+        if s.state[j] == BASIC {
+            worst = std.f64.max(worst, v.abs())
+            v = 0.0
+        }
+        s.d[j] = v
     }
     s.tau.packed = false
     s.tau.clear()
+    worst
 }
 
 /// Loads column `j` of `[A I]` into `aq`.
@@ -524,41 +586,120 @@ pub fn Simplex.load_column(mut s: Simplex, j: u64) {
     }
 }
 
-/// `row = rho^T [A I]`: the pivot row, over all variables.
+/// Which way a variable in `state` can go.
+@inline pub fn side_of(state: u8) -> f64 { if state == AT_LOWER { 1.0 } else if state == AT_UPPER { -1.0 } else { 0.0 } }
+
+/// Puts the columns that can move, neither basic nor fixed, first in each row, and sets `side`.
+pub fn Simplex.split_rows(mut s: Simplex) {
+    s.free.clear()
+    for j in 0..s.n + s.m {
+        s.side[j] = side_of(s.state[j])
+        if s.state[j] == FREE { s.free.push(j.to_u32()) }
+    }
+    for i in 0..s.m {
+        let from = s.ar.start[i]
+        let to = s.ar.start[i + 1]
+        while from < to {
+            let st = s.state[s.ar.index[from].to_u64()]
+            if st == BASIC || st == FIXED {
+                to -= 1
+                swap_in_row(mut s, from, to)
+            } else { from += 1 }
+        }
+        s.movable[i] = from
+    }
+}
+
+@inline priv fn swap_in_row(mut s: Simplex, p: u64, q: u64) {
+    if p == q { return }
+    let (i, v, k) = (s.ar.index[p], s.ar.value[p], s.in_cols[p])
+    s.ar.index[p] = s.ar.index[q]
+    s.ar.value[p] = s.ar.value[q]
+    s.in_cols[p] = s.in_cols[q]
+    s.ar.index[q] = i
+    s.ar.value[q] = v
+    s.in_cols[q] = k
+    s.in_rows[s.in_cols[p].to_u64()] = p.to_u32()
+    s.in_rows[k.to_u64()] = q.to_u32()
+}
+
+/// The sum of `value[k] * x[index[k]]`.
+@inline pub fn dot(index: [u32], value: [f64], x: [f64]) -> f64 {
+    // Four sums at once, as each addition has to wait for the one before.
+    let (a, b, c, d) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let n = index.len()
+    let k: u64 = 0
+    while k + 4 <= n {
+        a += value[k] * x[index[k].to_u64()]
+        b += value[k + 1] * x[index[k + 1].to_u64()]
+        c += value[k + 2] * x[index[k + 2].to_u64()]
+        d += value[k + 3] * x[index[k + 3].to_u64()]
+        k += 4
+    }
+    while k < n {
+        a += value[k] * x[index[k].to_u64()]
+        k += 1
+    }
+    (a + b) + (c + d)
+}
+
+/// `row = rho^T [A I]`: the pivot row, over the variables that can move. When it has many entries it
+/// comes without a list of them.
 pub fn Simplex.price(mut s: Simplex) {
     s.row.clear()
     let share = s.rho.density()
-    if share > 0.4 {
-        // Most rows take part, so dot products over the nonbasic columns win.
+    if share > 0.3 && s.a.nonzeros() > 8 * s.n {
+        // Many rows take part, so dot products over the nonbasic columns win.
         for j in 0..s.n {
             if s.state[j] == BASIC || s.state[j] == FIXED { continue }
-            let v: f64 = 0.0
-            for k in s.a.start[j]..s.a.start[j + 1] { v += s.a.value[k] * s.rho.val[s.a.index[k].to_u64()] }
-            if v.abs() > 1e-14 {
-                s.row.val[j] = v
-                s.row.idx.push(j.to_u32())
+            let (from, to) = (s.a.start[j], s.a.start[j + 1])
+            let v = dot(s.a.index[from..to], s.a.value[from..to], s.rho.val)
+            if v.abs() > 1e-14 { s.row.val[j] = v }
+        }
+        s.row.packed = false
+    } else {
+        let list = s.dens_row < 0.1
+        for t in 0..if s.rho.packed { s.rho.idx.len() } else { s.m } {
+            let i = if s.rho.packed { s.rho.idx[t].to_u64() } else { t }
+            let v = s.rho.val[i]
+            if v == 0.0 { continue }
+            let (from, to) = (s.ar.start[i], s.movable[i])
+            if list {
+                for k in from..to { s.row.add(s.ar.index[k], v * s.ar.value[k]) }
+            } else {
+                for k in from..to { s.row.val[s.ar.index[k].to_u64()] += v * s.ar.value[k] }
             }
         }
-    } else if s.dens_row < 0.1 {
-        for i in s.rho.idx {
-            let iu = i.to_u64()
-            let v = s.rho.val[iu]
-            for k in s.ar.start[iu]..s.ar.start[iu + 1] { s.row.add(s.ar.index[k], v * s.ar.value[k]) }
-        }
-    } else {
-        for i in s.rho.idx {
-            let iu = i.to_u64()
-            let v = s.rho.val[iu]
-            for k in s.ar.start[iu]..s.ar.start[iu + 1] { s.row.val[s.ar.index[k].to_u64()] += v * s.ar.value[k] }
-        }
-        s.row.repack(1e-14)
+        if list { s.dens_row = 0.9 * s.dens_row + 0.1 * s.row.density() }
+        s.row.packed = list
     }
-    s.dens_row = 0.9 * s.dens_row + 0.1 * s.row.density()
-    for i in s.rho.idx {
-        let j = s.n + i.to_u64()
-        s.row.val[j] = s.rho.val[i.to_u64()]
-        s.row.idx.push(j.to_u32())
+    if s.rho.packed {
+        for i in s.rho.idx {
+            let j = s.n + i.to_u64()
+            if s.state[j] == BASIC || s.state[j] == FIXED { continue }
+            s.row.val[j] = s.rho.val[i.to_u64()]
+            if s.row.packed { s.row.idx.push(j.to_u32()) }
+        }
+        return
     }
+    for i in 0..s.m {
+        let j = s.n + i
+        let v = s.rho.val[i] * s.side[j].abs()
+        s.row.val[j] = v
+        if s.row.packed && v != 0.0 { s.row.idx.push(j.to_u32()) }
+    }
+    for j in s.free {
+        let ju = j.to_u64()
+        if ju < s.n || s.state[ju] != FREE { continue }
+        s.row.val[ju] = s.rho.val[ju - s.n]
+        if s.row.packed { s.row.idx.push(j) }
+    }
+}
+
+/// Lists the entries of the pivot row, and of the row of B^-1 behind it, where `price` has not.
+pub fn Simplex.list_row(mut s: Simplex) {
+    if !s.rho.packed { s.rho.repack(0.0) }
+    if !s.row.packed { s.row.repack(1e-14) }
 }
 
 /// Puts `q` in the basis at slot `r` and the old variable on `side`.
@@ -566,7 +707,23 @@ pub fn Simplex.exchange(mut s: Simplex, r: u64, q: u64, side: u8) {
     let p = s.head[r].to_u64()
     s.state[p] = if s.lower[p] == s.upper[p] { FIXED } else { side }
     s.state[q] = BASIC
+    s.side[p] = side_of(s.state[p])
+    s.side[q] = 0.0
     s.head[r] = q.to_u32()
+    if q < s.n {
+        for k in s.a.start[q]..s.a.start[q + 1] {
+            let i = s.a.index[k].to_u64()
+            s.movable[i] -= 1
+            swap_in_row(mut s, s.in_rows[k].to_u64(), s.movable[i])
+        }
+    }
+    if p < s.n && s.state[p] != FIXED {
+        for k in s.a.start[p]..s.a.start[p + 1] {
+            let i = s.a.index[k].to_u64()
+            swap_in_row(mut s, s.in_rows[k].to_u64(), s.movable[i])
+            s.movable[i] += 1
+        }
+    }
 }
 
 pub fn Simplex.out_of_time(s: Simplex) -> bool {

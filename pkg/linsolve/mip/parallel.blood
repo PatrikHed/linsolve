@@ -158,7 +158,7 @@ priv fn spread_nodes(mut team: Vec<Solver>) {
         let gain = poor_bound - rich_bound
         if gain <= 1e-9 * rich_bound.abs() { return }
         let gift = team[rich].give()
-        team[poor].take(gift)
+        team[poor].take(move gift)
     }
 }
 
@@ -174,7 +174,11 @@ priv fn Solver.spare_bound(s: Solver) -> f64 {
 /// A node on its way to another worker, with the bound changes that lead to it.
 priv struct Gift {
     pub path: Vec<Node>
-    pub basis: Vec<u8>
+    /// The bounds found at each of them.
+    pub found: Vec<Vec<Bound>>
+    /// Its basis, if it has one, and the cuts tight there with their states.
+    pub basis: SavedBasis
+    pub cuts: Vec<(Cut, u8)>
 }
 
 priv fn Solver.give(mut s: Solver) -> Gift {
@@ -192,30 +196,46 @@ priv fn Solver.give(mut s: Solver) -> Gift {
         at = s.nodes[at.to_u64()].parent
     }
     path.reverse()
+    let found: Vec<Vec<Bound>> = [if v.found == linsolve.lp.NONE { [] } else { s.found[v.found.to_u64()].clone() } for v in path]
     let id = s.nodes[node.to_u64()].basis
-    let basis: Vec<u8> = []
+    let basis = SavedBasis { state: [], tight: [], weight: [] }
+    let cuts: Vec<(Cut, u8)> = []
     if id != linsolve.lp.NONE {
-        // Without cuts, since the other worker has other ones.
-        for j in 0..s.p.col_count() + s.p.row_count() { basis.push(s.bases[id.to_u64()].state[j]) }
-        s.bases[id.to_u64()].state = []
-        s.free_bases.push(id)
+        for t in s.bases[id.to_u64()].tight { cuts.push((s.sep.store[t.0.to_u64()].cut.clone(), t.1)) }
+        basis = s.take_basis(id)
         s.nodes[node.to_u64()].basis = linsolve.lp.NONE
     }
-    Gift { path: move path, basis: move basis }
+    Gift { path: move path, found: move found, basis: move basis, cuts: move cuts }
 }
 
-priv fn Solver.take(mut s: Solver, gift: Gift) {
+priv fn Solver.take(mut s: Solver, move gift: Gift) {
     let parent = linsolve.lp.NONE
-    for step in gift.path {
+    let Gift { path, found, basis, cuts } = move gift
+    let k: u64 = 0
+    for bounds in move found {
+        let step = path[k]
+        k += 1
         let node = step
         node.parent = parent
         node.basis = linsolve.lp.NONE
+        node.found = linsolve.lp.NONE
+        if bounds.len() > 0 {
+            node.found = s.found.len().to_u32()
+            s.found_count += bounds.len()
+            s.found.push(move bounds)
+        }
         parent = s.nodes.len().to_u32()
         s.nodes.push(node)
     }
-    if gift.basis.len() > 0 {
+    if basis.state.len() > 0 {
         let id = s.bases.len().to_u32()
-        s.bases.push(SavedBasis { state: gift.basis.clone(), lp: 0 })
+        // Names mean nothing to another worker.
+        basis.tight.clear()
+        for c in move cuts {
+            let (cut, state) = move c
+            basis.tight.push((s.sep.name_cut(move cut), state))
+        }
+        s.bases.push(move basis)
         s.nodes[parent.to_u64()].basis = id
     }
     push_open(mut s, parent)

@@ -8,6 +8,8 @@ namespace linsolve.mip
 
 /// Nodes in a row at which a cut may be slack before it leaves the LP.
 priv const PATIENCE: u32 = 4
+/// The same for rounds at the root.
+priv const ROOT_PATIENCE: u32 = 3
 
 /// `value * x[index] <= rhs`.
 pub struct Cut {
@@ -18,8 +20,16 @@ pub struct Cut {
     pub efficacy: f64
 }
 
+/// A cut and how many bases need it, the LP's own included.
+pub struct StoredCut {
+    pub cut: Cut
+    pub users: u32
+}
+
+priv fn no_cut() -> Cut { Cut { index: [], value: [], rhs: 0.0, efficacy: 0.0 } }
+
 /// `x <= slope * y + base` (or `>=`), from a row with two columns.
-@derive(Copy) priv struct VarBound {
+@derive(Copy) pub struct VarBound {
     pub y: u32
     pub slope: f64
     pub base: f64
@@ -53,7 +63,8 @@ pub struct Separator {
     /// For each LP row: a number that names its cut, and how often in a row it was slack.
     pub id: Vec<u32>
     pub age: Vec<u32>
-    pub next_id: u32
+    /// Every cut that is in the LP or that a stored basis needs, by name.
+    pub store: Vec<StoredCut>
     /// Cuts that left the LP, in case a later node violates them.
     pub pool: Vec<Cut>
     /// The point to cut off.
@@ -70,7 +81,7 @@ pub struct Separator {
 }
 
 pub fn Separator.new() -> Separator {
-    Separator { n: 0, m: 0, rows: linsolve.lp.Sparse.new(), row_lower: [], row_upper: [], row_integral: [], id: [], age: [], next_id: 0, pool: [], x: [], upper_by: [], lower_by: [], sum: linsolve.lp.SVec.new(0), out: linsolve.lp.SVec.new(0), items: [], cuts: [], stalled: false }
+    Separator { n: 0, m: 0, rows: linsolve.lp.Sparse.new(), row_lower: [], row_upper: [], row_integral: [], id: [], age: [], store: [StoredCut { cut: no_cut(), users: 1 }], pool: [], x: [], upper_by: [], lower_by: [], sum: linsolve.lp.SVec.new(0), out: linsolve.lp.SVec.new(0), items: [], cuts: [], stalled: false }
 }
 
 priv fn separator_for(s: Solver) -> Separator {
@@ -89,7 +100,6 @@ priv fn separator_for(s: Solver) -> Separator {
     sep.lower_by = Vec.filled(n, .None)
     sep.sum = linsolve.lp.SVec.new(n)
     sep.out = linsolve.lp.SVec.new(n)
-    find_var_bounds(s.p, s.rows, mut sep)
     for i in 0..m {
         for k in s.rows.start[i]..s.rows.start[i + 1] {
             let a = s.rows.value[k]
@@ -100,28 +110,6 @@ priv fn separator_for(s: Solver) -> Separator {
         if (hi < INF && hi != hi.round()) || (lo > -INF && lo != lo.round()) { sep.row_integral[i] = false }
     }
     sep
-}
-
-/// Finds columns whose bounds follow another, integer, column.
-priv fn find_var_bounds(p: linsolve.lp.Problem, rows: linsolve.lp.Sparse, mut sep: Separator) {
-    for i in 0..rows.len() {
-        let k = rows.start[i]
-        if rows.start[i + 1] - k != 2 { continue }
-        for side in 0..2u64 {
-            let x = rows.index[k + side]
-            let y = rows.index[k + 1 - side]
-            if p.integer[x.to_u64()] || !p.integer[y.to_u64()] { continue }
-            let a = rows.value[k + side]
-            let b = rows.value[k + 1 - side]
-            // a x + b y <= hi and a x + b y >= lo.
-            for z in 0..2u64 {
-                let rhs = if z == 0 { p.row_upper[i] } else { p.row_lower[i] }
-                if rhs.is_infinite() { continue }
-                let vb = VarBound { y, slope: -b / a, base: rhs / a }
-                if (a > 0.0) == (z == 0) { sep.upper_by[x.to_u64()] = .Some(vb) } else { sep.lower_by[x.to_u64()] = .Some(vb) }
-            }
-        }
-    }
 }
 
 /// Adds rounds of cuts to the root LP while they keep raising its bound.
@@ -140,7 +128,7 @@ pub fn cut_loop(mut s: Solver) {
         // A solution lets reduced costs tighten the root between rounds.
         if round == 5 && s.o.heuristics && s.best == INF && s.fracs.len() > 0 { dive(mut s, .Largest) }
         if s.fracs.len() == 0 || s.out_of_time() || s.root_bound >= s.cutoff() { break }
-        if !add_round(mut s, mut sep, 1) { break }
+        if !add_round(mut s, mut sep, ROOT_PATIENCE) { break }
         let status = s.solve_lp(std.u64.MAX)
         if status == .Infeasible || status == .Cutoff {
             s.root_bound = s.cutoff()
@@ -205,16 +193,17 @@ priv fn add_round(mut s: Solver, mut sep: Separator, patience: u32) -> bool {
     let n = sep.n
     let m = sep.m
     sep.x = s.lp_point()
+    choose_var_bounds(s, mut sep)
     sep.cuts.clear()
-    if patience == 1 { grow_older(s, mut sep) }
+    if patience == ROOT_PATIENCE { grow_older(s, mut sep) }
     from_pool(mut sep)
     from_lessons(mut s, mut sep)
     if sep.stalled { separate_parity(mut s, mut sep) }
     separate_tableau(mut s, mut sep)
     separate_rows(mut s, mut sep)
-    let chosen = choose_cuts(mut sep.cuts, if patience == 1 { 50 + (m + n) / 10 } else { 20 + (m + n) / 50 })
+    let chosen = choose_cuts(mut sep.cuts, if patience == ROOT_PATIENCE { 50 + (m + n) / 10 } else { 40 + (m + n) / 50 })
     if chosen.len() == 0 { return false }
-    rebuild_lp(mut s, mut sep, chosen, patience)
+    rebuild_lp(mut s, mut sep, move chosen, [], patience)
     true
 }
 
@@ -231,14 +220,42 @@ pub fn trim_cuts(mut s: Solver) -> bool {
     let old: u64 = 0
     for i in sep.m..sep.age.len() { if sep.age[i] >= PATIENCE { old += 1 } }
     let trim = old > 5 && old * 5 > sep.age.len() - sep.m
-    if trim { rebuild_lp(mut s, mut sep, [], PATIENCE) }
+    if trim { rebuild_lp(mut s, mut sep, [], [], PATIENCE) }
     s.sep = move sep
     trim
 }
 
-/// Replaces the LP by one with the cuts of `chosen`, without those slack `patience` times in a row.
-/// The basis stays.
-priv fn rebuild_lp(mut s: Solver, mut sep: Separator, chosen: Vec<Cut>, patience: u32) {
+/// Puts cuts back into the LP that stored basis `id` had tight and that have left since.
+pub fn bring_back(mut s: Solver, id: u32) {
+    let sep = std.mem.replace(mut s.sep, Separator.new())
+    let here: Vec<u32> = Vec.filled(sep.store.len(), linsolve.lp.NONE)
+    for i in sep.m..sep.id.len() { here[sep.id[i].to_u64()] = i.to_u32() }
+    let back: Vec<u32> = []
+    for t in s.bases[id.to_u64()].tight {
+        let i = here[t.0.to_u64()]
+        // The cuts that are still here must not leave now either.
+        if i == linsolve.lp.NONE { back.push(t.0) } else { sep.age[i.to_u64()] = std.num.min(sep.age[i.to_u64()], PATIENCE - 1) }
+    }
+    if back.len() > 0 { rebuild_lp(mut s, mut sep, [], back, PATIENCE) }
+    s.sep = move sep
+}
+
+/// One basis less needs cut `id`.
+pub fn Separator.release(mut sep: Separator, id: u32) {
+    let k = id.to_u64()
+    sep.store[k].users -= 1
+    if sep.store[k].users == 0 { sep.store[k].cut = no_cut() }
+}
+
+/// Stores a cut under a new name.
+pub fn Separator.name_cut(mut sep: Separator, move cut: Cut) -> u32 {
+    sep.store.push(StoredCut { cut: move cut, users: 1 })
+    (sep.store.len() - 1).to_u32()
+}
+
+/// Replaces the LP by one with the cuts of `chosen` and the stored ones named in `back`, without
+/// those slack `patience` times in a row. The basis stays.
+priv fn rebuild_lp(mut s: Solver, mut sep: Separator, move chosen: Vec<Cut>, back: [u32], patience: u32) {
     let n = sep.n
     let m = sep.m
     let kept = linsolve.lp.Sparse.new()
@@ -256,7 +273,8 @@ priv fn rebuild_lp(mut s: Solver, mut sep: Separator, chosen: Vec<Cut>, patience
     for i in 0..sep.rows.len() {
         if i >= m {
             if sep.age[i] >= patience && s.lp.state[n + i] == linsolve.lp.BASIC {
-                if patience > 1 { sep.keep_in_pool(i) }
+                if patience != ROOT_PATIENCE { sep.keep_in_pool(i) }
+                sep.release(sep.id[i])
                 continue
             }
             state.push(s.lp.state[n + i])
@@ -271,7 +289,11 @@ priv fn rebuild_lp(mut s: Solver, mut sep: Separator, chosen: Vec<Cut>, patience
         id.push(sep.id[i])
         age.push(sep.age[i])
     }
-    for c in chosen {
+    let names = back.to_vec()
+    for name in back { sep.store[name.to_u64()].users += 1 }
+    for c in move chosen { names.push(sep.name_cut(move c)) }
+    for name in names {
+        let c = sep.store[name.to_u64()].cut
         let whole = c.rhs == c.rhs.round()
         for k in 0..c.index.len() {
             kept.push(c.index[k], c.value[k])
@@ -283,8 +305,7 @@ priv fn rebuild_lp(mut s: Solver, mut sep: Separator, chosen: Vec<Cut>, patience
         integral.push(whole)
         state.push(linsolve.lp.BASIC)
         weights.push(1.0)
-        sep.next_id += 1
-        id.push(sep.next_id)
+        id.push(name)
         age.push(0)
     }
     sep.rows = move kept
@@ -296,7 +317,6 @@ priv fn rebuild_lp(mut s: Solver, mut sep: Separator, chosen: Vec<Cut>, patience
     install_lp(mut s, sep, scale)
     s.lp.load_basis(state)
     for r in 0..s.lp.m { s.lp.weight[r] = weights[s.lp.head[r].to_u64()] }
-    s.cut_ids.push([sep.id[i] for i in m..sep.id.len()])
 }
 
 /// Remembers the cut in LP row `i`.
@@ -379,6 +399,7 @@ priv fn separate_tableau(mut s: Solver, mut sep: Separator) {
         rho.clear()
         rho.add(r.to_u32(), 1.0)
         s.lp.factor.btran(mut rho, s.lp.dens_rho, false)
+        if !rho.packed { rho.repack(0.0) }
         mult.clear()
         // Undo the LP's scaling so that column j has coefficient one.
         let top: f64 = 0.0
@@ -731,7 +752,8 @@ priv fn emit(s: Solver, mut sep: Separator, rhs0: f64) {
         act += c * sep.x[j]
         least = std.f64.min(least, c.abs())
     }
-    if cut.index.len() == 0 || cut.index.len() > 1000 + sep.n / 5 || top > 1e6 * least { return }
+    // A long cut makes every later step of the simplex dearer, and more than it is worth.
+    if cut.index.len() == 0 || cut.index.len() > 30 + sep.n / 20 || top > 1e6 * least { return }
     norm = norm.sqrt()
     cut.rhs = rhs + 1e-9 * std.f64.max(1.0, rhs.abs())
     if s.p.has_whole(cut) && (rhs - rhs.round()).abs() < 1e-7 { cut.rhs = rhs.round() }

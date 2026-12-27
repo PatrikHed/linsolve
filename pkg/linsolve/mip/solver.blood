@@ -51,16 +51,38 @@ pub struct Outcome {
     pub depth: u32
     /// Where its starting basis is in `bases`.
     pub basis: u32
+    /// Where the bounds that hold below it, beyond what follows from the branching, are in `found`.
+    pub found: u32
     /// The parent's fractional distance to `value` and LP objective, for pseudocosts.
     pub gap: f64
     pub from: f64
 }
 
+/// A bound of a column.
+@derive(Copy) pub struct Bound { pub col: u32, pub is_upper: bool, pub value: f64 }
+
+/// The most bounds to keep in `found`.
+priv const MOST_FOUND: u64 = 8_000_000
+
 /// A basis of an earlier LP, which may have had other cuts.
 pub struct SavedBasis {
+    /// The states of the columns and of the model's rows.
     pub state: Vec<u8>
-    pub lp: u64
+    /// The cuts that were tight, by name, and their states. Those that were slack do not matter.
+    pub tight: Vec<(u32, u8)>
+    /// The edge weights of the basic ones in `state`, in order.
+    pub weight: Vec<f32>
 }
+
+/// What a root LP says about integer columns: its objective, and the value and reduced cost of each
+/// that has one.
+pub struct RootLp {
+    pub z: f64
+    pub costs: Vec<(u32, f64, f64)>
+}
+
+/// The most root LPs to keep.
+priv const MOST_ROOT_LPS: u64 = 40
 
 pub struct Solver {
     pub p: linsolve.lp.Problem
@@ -80,11 +102,12 @@ pub struct Solver {
     // Rows that block moving a column down or up.
     pub down_locks: Vec<u32>
     pub up_locks: Vec<u32>
-    // The root LP, for fixing by reduced cost when better solutions arrive.
-    pub root_x: Vec<f64>
-    pub root_d: Vec<f64>
-    /// Its objective. `root_bound` may be higher, so the reduced costs do not go with that.
-    pub root_z: f64
+    /// Bounds of each continuous column that depend on an integer one.
+    pub upper_by: Vec<Vec<VarBound>>
+    pub lower_by: Vec<Vec<VarBound>>
+    /// The LPs solved at the root, for fixing by reduced cost when better solutions arrive.
+    pub root_lps: Vec<RootLp>
+    pub root_lp_hand: u64
     pub root_bound: f64
     /// The best objective when they were last used for that, and the share of integers then fixed.
     pub fixed_at: f64
@@ -103,11 +126,13 @@ pub struct Solver {
     pub lesson_room: u64
     pub lesson_uses: u64
     pub lesson_hits: u64
-    /// The cuts of every LP so far; a saved basis says which one it belongs to.
-    pub cut_ids: Vec<Vec<u32>>
     /// Entered nodes to pass by before trying cuts again, and how many it was last time.
     pub cut_wait: u64
     pub cut_pause: u64
+    /// For nodes, bounds that reduced costs and probing gave them; and those of the node at hand.
+    pub found: Vec<Vec<Bound>>
+    pub found_here: Vec<Bound>
+    pub found_count: u64
     pub free_bases: Vec<u32>
     /// Open nodes, a binary heap with the lowest bound first.
     pub open: Vec<u32>
@@ -134,6 +159,12 @@ pub struct Solver {
     pub heuristic_turn: u64
     /// How many of the integers that could be fixed a neighbourhood search fixes.
     pub fix_share: f64
+    /// Permutations of the columns that map the model to itself.
+    pub swaps: Vec<Vec<u32>>
+    /// The columns branched on from the root to the present node.
+    pub path: Vec<u32>
+    /// Scratch space for `break_symmetry`.
+    pub in_orbit: Vec<bool>
     pub unproved: bool
     /// Fractional integer columns of the last LP.
     pub fracs: Vec<u32>
@@ -209,9 +240,10 @@ pub fn begin(move p: linsolve.lp.Problem, o: Options) -> Solver {
         up: Vec.filled(n, .{})
         down_locks: move down_locks
         up_locks: move up_locks
-        root_x: []
-        root_d: []
-        root_z: -INF
+        upper_by: [[] for _ in 0..n]
+        lower_by: [[] for _ in 0..n]
+        root_lps: []
+        root_lp_hand: 0
         root_bound: -INF
         fixed_at: INF
         fixed_share_root: 0.0
@@ -226,9 +258,11 @@ pub fn begin(move p: linsolve.lp.Problem, o: Options) -> Solver {
         lesson_room
         lesson_uses: 0
         lesson_hits: 0
-        cut_ids: [[]]
         cut_wait: 0
         cut_pause: 0
+        found: []
+        found_here: []
+        found_count: 0
         free_bases: []
         open: []
         resume: linsolve.lp.NONE
@@ -245,6 +279,9 @@ pub fn begin(move p: linsolve.lp.Problem, o: Options) -> Solver {
         telling_steps: 0.0
         heuristic_turn: 0
         fix_share: 1.0
+        swaps: []
+        path: []
+        in_orbit: Vec.filled(n, false)
         unproved: false
         fracs: []
     }
@@ -346,12 +383,14 @@ pub fn Solver.out_of_time(s: Solver) -> bool { std.perf.now_ns() >= s.o.deadline
 // LP
 // ---------------------------------------------------------------------------
 
-/// Tells the LP about bounds that changed.
+/// Tells the LP about bounds that changed. The LP's rows already say what a node's bounds mean for
+/// continuous columns, and hearing it again would only make for more steps, so those columns keep
+/// the root's bounds there.
 pub fn Solver.sync(mut s: Solver) {
     for c in s.dom.touched {
         let j = c.to_u64()
         s.dom.is_touched[j] = false
-        s.lp.set_bounds(j, s.dom.lower[j], s.dom.upper[j])
+        if s.p.integer[j] { s.lp.set_bounds(j, s.dom.lower[j], s.dom.upper[j]) } else { s.lp.set_bounds(j, s.root_lower[j], s.root_upper[j]) }
     }
     s.dom.touched.clear()
 }
@@ -481,6 +520,9 @@ priv fn Solver.complete_at_root(mut s: Solver, x: [f64]) -> Option<Stage> {
 pub fn run_root(mut s: Solver, start: [f64]) -> Stage {
     s.dom.wake_all()
     if !s.dom.propagate(s.p, s.rows) { return .Done { status: .Infeasible } }
+    s.dom.trail.clear()
+    find_var_bounds(mut s)
+    if s.o.cuts && !probe_binaries(mut s) { return .Done { status: .Infeasible } }
     s.commit()
     s.lp.perturb = true
     let status = s.solve_lp(std.u64.MAX)
@@ -528,7 +570,8 @@ pub fn run_root(mut s: Solver, start: [f64]) -> Stage {
         if s.dom.failed { return finish(s) }
         if s.fixed_share() >= 0.1 { return .Restart }
     }
-    s.nodes.push(Node { bound: s.root_bound, value: 0.0, parent: linsolve.lp.NONE, col: linsolve.lp.NONE, is_upper: false, depth: 0, basis: linsolve.lp.NONE, gap: 0.0, from: 0.0 })
+    if s.o.depth == 0 { s.swaps = find_symmetry(s.p, s.rows, s.o.deadline) }
+    s.nodes.push(Node { bound: s.root_bound, value: 0.0, parent: linsolve.lp.NONE, col: linsolve.lp.NONE, is_upper: false, depth: 0, basis: linsolve.lp.NONE, found: linsolve.lp.NONE, gap: 0.0, from: 0.0 })
     let id = s.keep_basis()
     s.nodes[0].basis = id
     push_open(mut s, 0)
@@ -544,7 +587,11 @@ pub fn explore(mut s: Solver, budget: u64) -> Stage {
         s.resume = linsolve.lp.NONE
         if s.nodes[node.to_u64()].bound >= s.cutoff() {
             // The heap has the lowest bound on top, so nothing left there is better.
-            if s.open.len() > 0 && s.lower_bound() < s.cutoff() { continue }
+            if s.open.len() > 0 && s.lower_bound() < s.cutoff() {
+                let id = s.nodes[node.to_u64()].basis
+                if id != linsolve.lp.NONE { let _ = s.take_basis(id) }
+                continue
+            }
             s.open.clear()
             break
         }
@@ -637,15 +684,35 @@ priv fn finish(s: Solver) -> Stage { .Done { status: s.outcome() } }
 
 /// Remembers the root LP.
 pub fn note_root(mut s: Solver) {
-    s.root_z = s.lp_objective()
-    s.root_bound = s.round_bound(s.root_z)
-    s.root_x = s.lp_point()
-    s.root_d = [s.lp.reduced_cost(j) for j in 0..s.p.col_count()]
+    let z = s.lp_objective()
+    s.root_bound = s.round_bound(z)
+    let costs: Vec<(u32, f64, f64)> = []
+    for j in 0..s.p.col_count() {
+        if !s.p.integer[j] || s.lp.state[j] == linsolve.lp.BASIC { continue }
+        let d = s.lp.reduced_cost(j)
+        if d.abs() > 1e-7 { costs.push((j.to_u32(), s.lp.value(j), d)) }
+    }
+    let now = RootLp { z, costs: move costs }
+    // The oldest say least.
+    if s.root_lps.len() < MOST_ROOT_LPS { s.root_lps.push(move now) } else {
+        s.root_lps[s.root_lp_hand] = move now
+        s.root_lp_hand = (s.root_lp_hand + 1) % MOST_ROOT_LPS
+    }
 }
 
 /// Stores the current basis for a later node.
 pub fn Solver.keep_basis(mut s: Solver) -> u32 {
-    let basis = SavedBasis { state: s.lp.save_basis(), lp: s.cut_ids.len() - 1 }
+    let base = s.p.col_count() + s.p.row_count()
+    let basis = SavedBasis { state: [s.lp.state[j] for j in 0..base], tight: [], weight: [] }
+    for i in s.sep.m..s.sep.id.len() {
+        let st = s.lp.state[s.sep.n + i]
+        if st == linsolve.lp.BASIC { continue }
+        basis.tight.push((s.sep.id[i], st))
+        s.sep.store[s.sep.id[i].to_u64()].users += 1
+    }
+    let weight: Vec<f64> = Vec.filled(base, 0.0)
+    for r in 0..s.lp.m { if s.lp.head[r].to_u64() < base { weight[s.lp.head[r].to_u64()] = s.lp.weight[r] } }
+    basis.weight = [weight[j].to_f32() for j in 0..base if basis.state[j] == linsolve.lp.BASIC]
     if s.free_bases.len() > 0 {
         let id = s.free_bases.pop() ?? 0
         s.bases[id.to_u64()] = move basis
@@ -655,28 +722,39 @@ pub fn Solver.keep_basis(mut s: Solver) -> u32 {
     (s.bases.len() - 1).to_u32()
 }
 
-/// Loads a stored basis and forgets it. Cuts that have come since start out slack.
-priv fn Solver.use_basis(mut s: Solver, id: u32) {
-    let SavedBasis { state, lp } = std.mem.replace(mut s.bases[id.to_u64()], SavedBasis { state: [], lp: 0 })
+/// Takes a stored basis out. The cuts it names are no longer kept for it.
+pub fn Solver.take_basis(mut s: Solver, id: u32) -> SavedBasis {
     s.free_bases.push(id)
-    let now = s.cut_ids.len() - 1
-    if lp == now {
-        s.lp.load_basis(state)
-        return
+    let basis = std.mem.replace(mut s.bases[id.to_u64()], SavedBasis { state: [], tight: [], weight: [] })
+    for t in basis.tight { s.sep.release(t.0) }
+    basis
+}
+
+/// Loads a stored basis and forgets it. Its tight cuts come back into the LP if they have left, as
+/// it is no use without them; cuts that have come since start out slack.
+priv fn Solver.use_basis(mut s: Solver, id: u32) {
+    bring_back(mut s, id)
+    let SavedBasis { state, tight, weight } = s.take_basis(id)
+    let base = state.len()
+    for i in s.sep.m..s.sep.id.len() {
+        let name = s.sep.id[i]
+        let st = for t in tight { if t.0 == name { break t.1 } } else { linsolve.lp.BASIC }
+        state.push(st)
     }
-    // Both lists of cuts go up, so one pass matches them.
-    let base = s.p.col_count() + s.p.row_count()
-    let fresh: Vec<u8> = [state[j] for j in 0..base]
+    s.lp.load_basis(state)
+    let known: Vec<f64> = Vec.filled(state.len(), 1.0)
     let k: u64 = 0
-    for c in s.cut_ids[now] {
-        while k < s.cut_ids[lp].len() && s.cut_ids[lp][k] < c { k += 1 }
-        fresh.push(if k < s.cut_ids[lp].len() && s.cut_ids[lp][k] == c { state[base + k] } else { linsolve.lp.BASIC })
+    for j in 0..base {
+        if state[j] != linsolve.lp.BASIC { continue }
+        if k < weight.len() { known[j] = weight[k].to_f64() }
+        k += 1
     }
-    s.lp.load_basis(fresh)
+    for r in 0..s.lp.m { s.lp.weight[r] = known[s.lp.head[r].to_u64()] }
 }
 
 /// Makes the present domain the root's.
 pub fn Solver.commit(mut s: Solver) {
+    for c in s.dom.trail { s.dom.touch(c.col) }
     s.dom.trail.clear()
     s.root_lower = s.dom.lower.clone()
     s.root_upper = s.dom.upper.clone()
@@ -686,7 +764,7 @@ pub fn Solver.commit(mut s: Solver) {
 priv fn enter(mut s: Solver, node: u32) {
     s.dom.undo_to(s.p, 0)
     if s.node_count % 64 == 0 { s.dom.recount(s.p) }
-    if s.root_x.len() > 0 && s.best < s.fixed_at {
+    if s.root_lps.len() > 0 && s.best < s.fixed_at {
         // Only a better solution makes the root's reduced costs say more.
         s.fixed_at = s.best
         fix_by_root(mut s)
@@ -699,10 +777,15 @@ priv fn enter(mut s: Solver, node: u32) {
         at = s.nodes[at.to_u64()].parent
     }
     let k = path.len()
+    s.path.clear()
     while k > 0 {
         k -= 1
         let v = path[k].to_u64()
-        if s.nodes[v].col != linsolve.lp.NONE { s.dom.tighten(s.p, s.nodes[v].col, s.nodes[v].is_upper, s.nodes[v].value) }
+        if s.nodes[v].col != linsolve.lp.NONE {
+            s.dom.tighten(s.p, s.nodes[v].col, s.nodes[v].is_upper, s.nodes[v].value)
+            s.path.push(s.nodes[v].col)
+        }
+        if s.nodes[v].found != linsolve.lp.NONE { for b in s.found[s.nodes[v].found.to_u64()] { s.dom.tighten(s.p, b.col, b.is_upper, b.value) } }
     }
     let id = s.nodes[node.to_u64()].basis
     if id != linsolve.lp.NONE {
@@ -712,19 +795,23 @@ priv fn enter(mut s: Solver, node: u32) {
     }
 }
 
+/// Remembers the bounds tightened since `mark` for the nodes below this one.
+pub fn Solver.note_found(mut s: Solver, mark: u64) {
+    if s.found_count >= MOST_FOUND { return }
+    for k in mark..s.dom.trail.len() {
+        let c = s.dom.trail[k]
+        let value = if c.is_upper { s.dom.upper[c.col.to_u64()] } else { s.dom.lower[c.col.to_u64()] }
+        s.found_here.push(Bound { col: c.col, is_upper: c.is_upper, value })
+    }
+}
+
 /// Tightens the root domain with the root reduced costs. Called with an empty trail, and leaves it
 /// empty, so the tightening is permanent.
 priv fn fix_by_root(mut s: Solver) {
-    let room = s.cutoff() - s.root_z
-    if room < 0.0 { return }
-    for j in 0..s.p.col_count() {
-        if !s.p.integer[j] { continue }
-        let d = s.root_d[j]
-        if d > 1e-7 {
-            s.dom.tighten(s.p, j.to_u32(), true, s.root_x[j] + room / d)
-        } else if d < -1e-7 {
-            s.dom.tighten(s.p, j.to_u32(), false, s.root_x[j] + room / d)
-        }
+    for r in s.root_lps {
+        let room = s.cutoff() - r.z
+        if room < 0.0 { return }
+        for e in r.costs { s.dom.tighten(s.p, e.0, e.2 > 0.0, e.1 + room / e.2) }
     }
     s.dom.propagate(s.p, s.rows)
     if !s.dom.failed { s.commit() }
@@ -751,10 +838,11 @@ priv fn fix_by_reduced_cost(mut s: Solver, z: f64) {
 /// `entered` says that the node comes from the heap rather than from its parent.
 priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 {
     let a = at.to_u64()
+    s.found_here.clear()
     let first = true
     let rounds: u64 = 0
     if entered && s.o.cuts && a > 0 {
-        if s.cut_wait > 0 { s.cut_wait -= 1 } else if s.cut_iterations * 12 < s.total_iterations + 6000 / s.team { rounds = 3 }
+        if s.cut_wait > 0 { s.cut_wait -= 1 } else if s.cut_iterations * 5 < s.total_iterations + 6000 / s.team { rounds = 3 }
     }
     let trimmed = false
     let cut_from: f64 = -INF
@@ -830,6 +918,7 @@ priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 {
         if s.best < INF {
             let mark = s.dom.trail.len()
             fix_by_reduced_cost(mut s, z)
+            s.note_found(mark)
             if s.dom.failed { return linsolve.lp.NONE }
             if s.dom.trail.len() > mark && !s.settle() { return linsolve.lp.NONE }
             if s.moved_off_point() { continue }
@@ -845,12 +934,18 @@ priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 {
         // Probing tightened something instead; solve again.
     }
 
+    if s.found_here.len() > 0 {
+        s.nodes[a].found = s.found.len().to_u32()
+        s.found_count += s.found_here.len()
+        s.found.push(std.mem.take(mut s.found_here))
+    }
+
     // Two children: go on with one, keep the other.
     let j = choice.col.to_u64()
     let v = choice.value
     let depth = s.nodes[a].depth + 1
-    let low = Node { bound: std.f64.max(s.nodes[a].bound, s.round_bound(choice.down)), value: v.floor(), parent: at, col: choice.col, is_upper: true, depth, basis: linsolve.lp.NONE, gap: v - v.floor(), from: z }
-    let high = Node { bound: std.f64.max(s.nodes[a].bound, s.round_bound(choice.up)), value: v.ceil(), parent: at, col: choice.col, is_upper: false, depth, basis: linsolve.lp.NONE, gap: v.ceil() - v, from: z }
+    let low = Node { bound: std.f64.max(s.nodes[a].bound, s.round_bound(choice.down)), value: v.floor(), parent: at, col: choice.col, is_upper: true, depth, basis: linsolve.lp.NONE, found: linsolve.lp.NONE, gap: v - v.floor(), from: z }
+    let high = Node { bound: std.f64.max(s.nodes[a].bound, s.round_bound(choice.up)), value: v.ceil(), parent: at, col: choice.col, is_upper: false, depth, basis: linsolve.lp.NONE, found: linsolve.lp.NONE, gap: v.ceil() - v, from: z }
     let go_up = prefer_up(s, j, v)
     let limit = s.cutoff()
     let next: u32 = linsolve.lp.NONE
@@ -869,6 +964,7 @@ priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 {
     if next != linsolve.lp.NONE {
         let c = next.to_u64()
         s.dom.tighten(s.p, choice.col, s.nodes[c].is_upper, s.nodes[c].value)
+        s.path.push(choice.col)
     }
     next
 }
@@ -896,6 +992,7 @@ priv fn nearly_whole(s: Solver, x: [f64]) -> Choice {
 pub fn Solver.moved_off_point(s: Solver) -> bool {
     for c in s.dom.touched {
         let j = c.to_u64()
+        if !s.p.integer[j] { continue }
         let v = s.lp.value(j)
         let slack = std.f64.max(1e-6, 2.0 * s.lp.primal_tol * s.lp.scale[j])
         if v < s.dom.lower[j] - slack || v > s.dom.upper[j] + slack { return true }

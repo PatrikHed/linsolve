@@ -10,10 +10,14 @@ namespace linsolve.lp
 
 /// Values below this are treated as cancelled.
 priv const DROP: f64 = 1e-14
+/// The share of nonzeros from which the rest of an elimination is done on a dense matrix.
+priv const DENSE_FROM: f64 = 0.35
+/// The least size of a dense block worth keeping for the solves.
+priv const DENSE_LEAST: u64 = 16
 /// Smallest pivot the elimination accepts.
 priv const MIN_PIVOT: f64 = 1e-10
 /// Above this share of nonzeros a solve does not use the depth-first search.
-priv const HYPER_LIMIT: f64 = 0.08
+priv const HYPER_LIMIT: f64 = 0.05
 
 pub struct Factor {
     pub m: u64
@@ -47,6 +51,21 @@ pub struct Factor {
     /// Slots in pivot order; `NONE` where an update moved the slot to the end.
     pub order: Vec<u32>
     pub place: Vec<u64>
+    // Where the entries inside the dense block begin (columns of U, rows of L) or end (rows of U).
+    pub uc_mid: Vec<u64>
+    pub ur_mid: Vec<u64>
+    pub lr_mid: Vec<u64>
+    /// The size of the dense block, zero when there is none. It repeats the last part of the factors
+    /// column by column, L below the diagonal and U above, for the solves that visit everything.
+    pub dense_n: u64
+    pub dense: Vec<f64>
+    /// The slots of the block at the last `build`, and one over their pivots: zero once replaced.
+    pub dense_slot: Vec<u32>
+    pub dense_inv: Vec<f64>
+    /// Where the block starts in `order`, `l_cols` and `l_rows`.
+    pub dense_at: u64
+    pub dense_l: u64
+    pub dense_lr: u64
     // What the next update needs, saved by `ftran` and `btran`.
     pub spike_idx: Vec<u32>
     pub spike_val: Vec<f64>
@@ -58,6 +77,10 @@ pub struct Factor {
     pub stack_at: Vec<u64>
     pub post: Vec<u32>
     pub work: Vec<f64>
+    // Dense solve scratch: the part of one or two vectors in the block, and two vectors side by side.
+    pub part: Vec<f64>
+    pub part2: Vec<f64>
+    pub pair: Vec<f64>
     /// Counts calls of `build`; L stays the same between them.
     pub build_id: u64
     /// Updates since the last `build`.
@@ -97,6 +120,16 @@ pub fn Factor.new(m: u64) -> Factor {
         ur_value: []
         order: []
         place: Vec.filled(m, 0)
+        uc_mid: Vec.filled(m, 0)
+        ur_mid: Vec.filled(m, 0)
+        lr_mid: Vec.filled(m, 0)
+        dense_n: 0
+        dense: []
+        dense_slot: []
+        dense_inv: []
+        dense_at: 0
+        dense_l: 0
+        dense_lr: 0
         spike_idx: []
         spike_val: []
         row_idx: []
@@ -106,6 +139,9 @@ pub fn Factor.new(m: u64) -> Factor {
         stack_at: []
         post: []
         work: Vec.filled(m, 0.0)
+        part: []
+        part2: []
+        pair: []
         build_id: 0
         updates: 0
         base_fill: 0
@@ -191,6 +227,7 @@ pub fn Factor.build(mut f: Factor, a: Sparse, mut head: Vec<u32>) {
     f.r_value.clear()
     f.build_id += 1
     f.updates = 0
+    f.dense_n = 0
     f.dropped.clear()
     for r in 0..m {
         f.lc_start[r] = 0
@@ -393,11 +430,18 @@ priv fn build_kernel(mut f: Factor, a: Sparse, head: Vec<u32>, left: Vec<u32>, m
         if !b.row_done[r] { counts_link(mut rows, r.to_u32(), r_len[r]) }
     }
 
+    let active: u64 = 0
+    for c in left { if b.slot_of[c.to_u64()] == NONE { active += c_len[c.to_u64()] } }
+
     // Multipliers of the current pivot, dense by row.
     let mult: Vec<f64> = Vec.filled(m, 0.0)
     let seen: Vec<bool> = Vec.filled(m, false)
 
     while todo > 0 {
+        if todo >= 12 && active.to_f64() > DENSE_FROM * (todo * todo).to_f64() {
+            build_dense(mut f, [c for c in left if b.slot_of[c.to_u64()] == NONE], c_start, c_len, ci, cv, mut b)
+            return
+        }
         // Find a pivot with a low Markowitz count that is not small in its column.
         let best_r: u32 = NONE
         let best_c: u32 = NONE
@@ -468,6 +512,7 @@ priv fn build_kernel(mut f: Factor, a: Sparse, head: Vec<u32>, left: Vec<u32>, m
         let cu = c.to_u64()
         counts_unlink(mut cols, c)
         counts_unlink(mut rows, r)
+        active -= c_len[cu]
         let l_from = f.l_index.len()
         for k in c_start[cu]..c_start[cu] + c_len[cu] {
             let i = ci[k]
@@ -575,6 +620,7 @@ priv fn build_kernel(mut f: Factor, a: Sparse, head: Vec<u32>, left: Vec<u32>, m
             } else {
                 for p in from..from + len { big = std.f64.max(big, cv[p].abs()) }
             }
+            active = active + len - c_len[c2u]
             c_len[c2u] = len
             c_max[c2u] = big
             counts_unlink(mut cols, c2)
@@ -588,6 +634,121 @@ priv fn build_kernel(mut f: Factor, a: Sparse, head: Vec<u32>, left: Vec<u32>, m
         }
         build_pivot(mut b, c, r, best_v)
         todo -= 1
+    }
+}
+
+/// Finishes an elimination whose remaining columns, `list`, have filled up: a dense left-looking LU
+/// with partial pivoting.
+priv fn build_dense(mut f: Factor, list: [u32], c_start: [u64], c_len: [u64], ci: [u32], cv: [f64], mut b: Build) {
+    // Rows by their current place, and the place of each row.
+    let rows: Vec<u32> = []
+    let place: Vec<u32> = Vec.filled(f.m, NONE)
+    for c in list {
+        for k in c_start[c.to_u64()]..c_start[c.to_u64()] + c_len[c.to_u64()] {
+            let i = ci[k]
+            if place[i.to_u64()] == NONE {
+                place[i.to_u64()] = rows.len().to_u32()
+                rows.push(i)
+            }
+        }
+    }
+    let n = rows.len()
+    // The multipliers of finished columns, one column after the other.
+    let l: Vec<f64> = Vec.filled(n * std.num.min(n, list.len()), 0.0)
+    let y: Vec<f64> = Vec.filled(n, 0.0)
+    let done: u64 = 0
+    let (order_from, l_from) = (b.order.len(), f.l_cols.len())
+    for c in list {
+        if done == n { return }
+        for v in mut y { v = 0.0 }
+        for k in c_start[c.to_u64()]..c_start[c.to_u64()] + c_len[c.to_u64()] { y[place[ci[k].to_u64()].to_u64()] = cv[k] }
+        // Four finished columns at a time.
+        let g: u64 = 0
+        while g + 4 <= done {
+            let (p, q, r, s) = (l[g * n..(g + 1) * n], l[(g + 1) * n..(g + 2) * n], l[(g + 2) * n..(g + 3) * n], l[(g + 3) * n..(g + 4) * n])
+            let u0 = y[g]
+            let u1 = y[g + 1] - p[g + 1] * u0
+            let u2 = y[g + 2] - p[g + 2] * u0 - q[g + 2] * u1
+            let u3 = y[g + 3] - p[g + 3] * u0 - q[g + 3] * u1 - r[g + 3] * u2
+            y[g + 1] = u1
+            y[g + 2] = u2
+            y[g + 3] = u3
+            g += 4
+            subtract_four(mut y, g, n, p, q, r, s, u0, u1, u2, u3)
+        }
+        while g < done {
+            let u = y[g]
+            let p = l[g * n..(g + 1) * n]
+            g += 1
+            if u != 0.0 { for i in g..n { y[i] -= u * p[i] } }
+        }
+        let at = done
+        for i in done..n { if y[i].abs() > y[at].abs() { at = i } }
+        let v = y[at]
+        // Left without a pivot; the repair takes care of it.
+        if v.abs() < MIN_PIVOT { continue }
+        if at != done {
+            y[at] = y[done]
+            y[done] = v
+            for k in 0..done {
+                let t = l[k * n + at]
+                l[k * n + at] = l[k * n + done]
+                l[k * n + done] = t
+            }
+            let r = rows[at]
+            rows[at] = rows[done]
+            rows[done] = r
+            place[r.to_u64()] = done.to_u32()
+            place[rows[at].to_u64()] = at.to_u32()
+        }
+        for k in 0..done {
+            if y[k].abs() > DROP {
+                build_u(mut b, rows[k], c, y[k])
+                l[done * n + k] = y[k]
+            }
+        }
+        let r = rows[done]
+        let from = f.l_index.len()
+        for i in done + 1..n {
+            let m = y[i] / v
+            l[done * n + i] = m
+            if m.abs() > DROP {
+                f.l_index.push(rows[i])
+                f.l_value.push(m)
+            }
+        }
+        if f.l_index.len() > from {
+            f.lc_start[r.to_u64()] = from
+            f.lc_end[r.to_u64()] = f.l_index.len()
+            f.l_cols.push(r)
+        }
+        build_pivot(mut b, c, r, v)
+        done += 1
+    }
+    if done < n || n < DENSE_LEAST { return }
+    f.dense_n = n
+    f.dense = move l
+    f.dense_inv = [1.0 / b.pivot[r.to_u64()] for r in rows]
+    f.dense_slot = move rows
+    f.dense_at = order_from
+    f.dense_l = l_from
+}
+
+/// `y -= u0 p + u1 q + u2 r + u3 s`, over places `from..to`.
+priv fn subtract_four(mut y: [f64], from: u64, to: u64, p: [f64], q: [f64], r: [f64], s: [f64], u0: f64, u1: f64, u2: f64, u3: f64) {
+    let (a, b, c, d) = (std.simd.f64x4.splat(-u0), std.simd.f64x4.splat(-u1), std.simd.f64x4.splat(-u2), std.simd.f64x4.splat(-u3))
+    let i = from
+    while i + 4 <= to {
+        let v = std.simd.f64x4.fma(a, std.simd.f64x4.load_slice(p, i), std.simd.f64x4.load_slice(y, i))
+        v = std.simd.f64x4.fma(b, std.simd.f64x4.load_slice(q, i), v)
+        v = std.simd.f64x4.fma(c, std.simd.f64x4.load_slice(r, i), v)
+        v = std.simd.f64x4.fma(d, std.simd.f64x4.load_slice(s, i), v)
+        std.simd.f64x4.store_slice(v, mut y, i)
+        i += 4
+    }
+    while i < to {
+        y[i] = y[i] - u0 * p[i] - u1 * q[i] - u2 * r[i] - u3 * s[i]
+        i += 1
     }
 }
 
@@ -607,7 +768,13 @@ priv fn finish_build(mut f: Factor, move b: Build) {
     }
     f.lr_index = Vec.filled(nl, 0)
     f.lr_value = Vec.filled(nl, 0.0)
-    for r in f.l_cols {
+    if f.dense_n == 0 {
+        f.dense_l = f.l_cols.len()
+        f.dense_at = m
+    }
+    for q in 0..f.l_cols.len() {
+        if q == f.dense_l { for r in 0..m { f.lr_mid[r] = f.lr_end[r] } }
+        let r = f.l_cols[q]
         for k in f.lc_start[r.to_u64()]..f.lc_end[r.to_u64()] {
             let i = f.l_index[k].to_u64()
             let p = f.lr_end[i]
@@ -617,9 +784,14 @@ priv fn finish_build(mut f: Factor, move b: Build) {
         }
     }
     f.l_rows.clear()
-    for r in b.order {
+    f.dense_lr = 0
+    for k in 0..m {
+        if k == f.dense_at { f.dense_lr = f.l_rows.len() }
+        let r = b.order[k]
         if f.lr_end[r.to_u64()] > f.lr_start[r.to_u64()] { f.l_rows.push(r) }
     }
+    if f.dense_n == 0 { f.dense_lr = f.l_rows.len() }
+    for k in 0..m { f.place[b.order[k].to_u64()] = k }
 
     // U both ways, leaving room in each row for later updates.
     let nu = b.u_row.len()
@@ -638,6 +810,7 @@ priv fn finish_build(mut f: Factor, move b: Build) {
     for r in 0..m {
         let cn = f.uc_end[r]
         f.uc_start[r] = c_total
+        f.uc_mid[r] = c_total
         f.uc_end[r] = c_total
         c_total += cn
         let rn = f.ur_end[r]
@@ -655,7 +828,9 @@ priv fn finish_build(mut f: Factor, move b: Build) {
         if s == NONE { continue }
         let r = b.u_row[k]
         let v = b.u_val[k]
+        // The entries of the block were found last.
         let p = f.uc_end[s.to_u64()]
+        if f.place[r.to_u64()] < f.dense_at { f.uc_mid[s.to_u64()] = p + 1 }
         f.uc_index[p] = r
         f.uc_value[p] = v
         f.uc_end[s.to_u64()] = p + 1
@@ -664,7 +839,7 @@ priv fn finish_build(mut f: Factor, move b: Build) {
         f.ur_value[q] = v
         f.ur_end[r.to_u64()] = q + 1
     }
-    for k in 0..m { f.place[b.order[k].to_u64()] = k }
+    for r in 0..m { f.ur_mid[r] = f.ur_end[r] }
     let Build { order, pivot, .. } = move b
     f.order = move order
     f.pivot = move pivot
@@ -752,6 +927,144 @@ priv fn go_hyper(x: SVec, expect: f64) -> bool {
     x.packed && expect < HYPER_LIMIT && x.idx.len().to_f64() < HYPER_LIMIT * x.val.len().to_f64()
 }
 
+// The dense block: `a` holds L below the diagonal and U above, column by column.
+
+/// Copies the values of `slots` to `part`. False when all are zero.
+priv fn gather(slots: [u32], val: [f64], mut part: Vec<f64>) -> bool {
+    part.clear()
+    let some = false
+    for s in slots {
+        let v = if s == NONE { 0.0 } else { val[s.to_u64()] }
+        if v != 0.0 { some = true }
+        part.push(v)
+    }
+    some
+}
+
+/// Solves `L y = y`.
+priv fn solve_l(a: [f64], mut y: [f64]) {
+    let n = y.len()
+    let g: u64 = 0
+    while g < n && y[g] == 0.0 { g += 1 }
+    while g + 4 <= n {
+        let (p, q, r, s) = (a[g * n..(g + 1) * n], a[(g + 1) * n..(g + 2) * n], a[(g + 2) * n..(g + 3) * n], a[(g + 3) * n..(g + 4) * n])
+        let u0 = y[g]
+        let u1 = y[g + 1] - p[g + 1] * u0
+        let u2 = y[g + 2] - p[g + 2] * u0 - q[g + 2] * u1
+        let u3 = y[g + 3] - p[g + 3] * u0 - q[g + 3] * u1 - r[g + 3] * u2
+        y[g + 1] = u1
+        y[g + 2] = u2
+        y[g + 3] = u3
+        g += 4
+        subtract_four(mut y, g, n, p, q, r, s, u0, u1, u2, u3)
+    }
+    while g < n {
+        for i in g + 1..n { y[i] -= y[g] * a[g * n + i] }
+        g += 1
+    }
+}
+
+/// Solves `U y = y`, where `inv` holds one over each pivot, or zero to leave a place out.
+priv fn solve_u(a: [f64], inv: [f64], mut y: [f64]) {
+    let n = y.len()
+    let g = n
+    while g > 0 && y[g - 1] == 0.0 { g -= 1 }
+    while g >= 4 {
+        g -= 4
+        let (p, q, r, s) = (a[g * n..(g + 1) * n], a[(g + 1) * n..(g + 2) * n], a[(g + 2) * n..(g + 3) * n], a[(g + 3) * n..(g + 4) * n])
+        let u3 = y[g + 3] * inv[g + 3]
+        let u2 = (y[g + 2] - s[g + 2] * u3) * inv[g + 2]
+        let u1 = (y[g + 1] - s[g + 1] * u3 - r[g + 1] * u2) * inv[g + 1]
+        let u0 = (y[g] - s[g] * u3 - r[g] * u2 - q[g] * u1) * inv[g]
+        y[g] = u0
+        y[g + 1] = u1
+        y[g + 2] = u2
+        y[g + 3] = u3
+        subtract_four(mut y, 0, g, p, q, r, s, u0, u1, u2, u3)
+    }
+    while g > 0 {
+        g -= 1
+        y[g] *= inv[g]
+        for i in 0..g { y[i] -= y[g] * a[g * n + i] }
+    }
+}
+
+/// Solves `U^T y = y`.
+priv fn solve_ut(a: [f64], inv: [f64], mut y: [f64]) {
+    let n = y.len()
+    let from: u64 = 0
+    while from < n && y[from] == 0.0 { from += 1 }
+    let g = from
+    while g + 4 <= n {
+        let (p, q, r, s) = (a[g * n..(g + 1) * n], a[(g + 1) * n..(g + 2) * n], a[(g + 2) * n..(g + 3) * n], a[(g + 3) * n..(g + 4) * n])
+        let (d0, d1, d2, d3) = dot_four(y, from, g, p, q, r, s)
+        let u0 = (y[g] - d0) * inv[g]
+        let u1 = (y[g + 1] - d1 - q[g] * u0) * inv[g + 1]
+        let u2 = (y[g + 2] - d2 - r[g] * u0 - r[g + 1] * u1) * inv[g + 2]
+        y[g + 3] = (y[g + 3] - d3 - s[g] * u0 - s[g + 1] * u1 - s[g + 2] * u2) * inv[g + 3]
+        y[g] = u0
+        y[g + 1] = u1
+        y[g + 2] = u2
+        g += 4
+    }
+    while g < n {
+        let sum: f64 = 0.0
+        for i in from..g { sum += a[g * n + i] * y[i] }
+        y[g] = (y[g] - sum) * inv[g]
+        g += 1
+    }
+}
+
+/// Solves `L^T y = y`.
+priv fn solve_lt(a: [f64], mut y: [f64]) {
+    let n = y.len()
+    let to = n
+    while to > 0 && y[to - 1] == 0.0 { to -= 1 }
+    let g = to
+    while g >= 4 {
+        g -= 4
+        let (p, q, r, s) = (a[g * n..(g + 1) * n], a[(g + 1) * n..(g + 2) * n], a[(g + 2) * n..(g + 3) * n], a[(g + 3) * n..(g + 4) * n])
+        let (d0, d1, d2, d3) = dot_four(y, g + 4, to, p, q, r, s)
+        let u3 = y[g + 3] - d3
+        let u2 = y[g + 2] - d2 - r[g + 3] * u3
+        let u1 = y[g + 1] - d1 - q[g + 3] * u3 - q[g + 2] * u2
+        y[g] = y[g] - d0 - p[g + 3] * u3 - p[g + 2] * u2 - p[g + 1] * u1
+        y[g + 1] = u1
+        y[g + 2] = u2
+        y[g + 3] = u3
+    }
+    while g > 0 {
+        g -= 1
+        let sum: f64 = 0.0
+        for i in g + 1..to { sum += a[g * n + i] * y[i] }
+        y[g] -= sum
+    }
+}
+
+/// The products of `y` with `p`, `q`, `r` and `s` over places `from..to`.
+priv fn dot_four(y: [f64], from: u64, to: u64, p: [f64], q: [f64], r: [f64], s: [f64]) -> (f64, f64, f64, f64) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let (a, b, c, d) = (zero, zero, zero, zero)
+    let i = from
+    while i + 4 <= to {
+        let v = std.simd.f64x4.load_slice(y, i)
+        a = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(p, i), a)
+        b = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(q, i), b)
+        c = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(r, i), c)
+        d = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(s, i), d)
+        i += 4
+    }
+    let (w0, w1, w2, w3) = (std.simd.f64x4.reduce_add(a), std.simd.f64x4.reduce_add(b), std.simd.f64x4.reduce_add(c), std.simd.f64x4.reduce_add(d))
+    while i < to {
+        w0 += y[i] * p[i]
+        w1 += y[i] * q[i]
+        w2 += y[i] * r[i]
+        w3 += y[i] * s[i]
+        i += 1
+    }
+    (w0, w1, w2, w3)
+}
+
 /// Solves `B y = x` in place. `expect` is the expected share of nonzeros in the result. With
 /// `keep`, saves what `update` needs when this column enters the basis.
 pub fn Factor.ftran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
@@ -761,7 +1074,7 @@ pub fn Factor.ftran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
         if go_hyper(x, expect) {
             solve_hyper(f.lc_start, f.lc_end, f.l_index, f.l_value, .None, mut x, mut f.mark, mut f.stack, mut f.stack_at, mut f.post)
         } else {
-            for r in f.l_cols {
+            for r in f.l_cols[0..f.dense_l] {
                 let ru = r.to_u64()
                 let v = x.val[ru]
                 if v.abs() > DROP {
@@ -772,13 +1085,17 @@ pub fn Factor.ftran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
                     x.val[ru] = 0.0
                 }
             }
+            if f.dense_n > 0 && gather(f.dense_slot, x.val, mut f.part) {
+                solve_l(f.dense, mut f.part)
+                for k in 0..f.dense_n { x.val[f.dense_slot[k].to_u64()] = f.part[k] }
+            }
             x.packed = false
         }
     }
     // R
     for t in 0..f.r_slot.len() {
-        let s: f64 = 0.0
-        for k in f.r_start[t]..f.r_start[t + 1] { s += f.r_value[k] * x.val[f.r_index[k].to_u64()] }
+        let (from, to) = (f.r_start[t], f.r_start[t + 1])
+        let s = dot(f.r_index[from..to], f.r_value[from..to], x.val)
         if s != 0.0 {
             let p = f.r_slot[t]
             if x.packed { x.add(p, s) } else { x.val[p.to_u64()] += s }
@@ -813,6 +1130,29 @@ pub fn Factor.ftran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
     x.idx.clear()
     let k = f.order.len()
     while k > 0 {
+        if k == f.dense_at + f.dense_n && f.dense_n > 0 {
+            k = f.dense_at
+            let slots = f.order[k..k + f.dense_n]
+            if gather(slots, x.val, mut f.part) {
+                solve_u(f.dense, f.dense_inv, mut f.part)
+                for q in 0..f.dense_n {
+                    let r = slots[q]
+                    if r == NONE { continue }
+                    let ru = r.to_u64()
+                    let v = f.part[q]
+                    if v.abs() > DROP {
+                        x.val[ru] = v
+                        x.idx.push(r)
+                        let a = f.uc_start[ru]
+                        let z = f.uc_mid[ru]
+                        axpy_neg(f.uc_index[a..z], f.uc_value[a..z], v, mut x.val)
+                    } else {
+                        x.val[ru] = 0.0
+                    }
+                }
+            }
+            continue
+        }
         k -= 1
         let r = f.order[k]
         if r == NONE { continue }
@@ -833,8 +1173,149 @@ pub fn Factor.ftran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
     x.packed = true
 }
 
+/// Whether solves whose results have these shares of nonzeros are worth doing side by side.
+pub fn Factor.pays_to_pair(f: Factor, one: f64, two: f64) -> bool { one >= HYPER_LIMIT && two >= HYPER_LIMIT && f.m >= 16 }
+
+/// Like `ftran` for `x`, with `keep`, and for `y`. Going through the factors once for both takes
+/// little longer than for one. The results come without a list of their nonzeros.
+pub fn Factor.ftran_two(mut f: Factor, mut x: SVec, mut y: SVec) {
+    let m = f.m
+    // All zero in between calls.
+    let w = std.mem.take(mut f.pair)
+    if w.len() != 2 * m { w = Vec.filled(2 * m, 0.0) }
+    for i in x.idx { w[2 * i.to_u64()] = x.val[i.to_u64()] }
+    if y.packed { for i in y.idx { w[2 * i.to_u64() + 1] = y.val[i.to_u64()] } } else { for i in 0..m { w[2 * i + 1] = y.val[i] } }
+    // L
+    for r in f.l_cols[0..f.dense_l] {
+        let ru = r.to_u64()
+        if w[2 * ru].abs() > DROP || w[2 * ru + 1].abs() > DROP {
+            let a = f.lc_start[ru]
+            let z = f.lc_end[ru]
+            axpy_two(f.l_index[a..z], f.l_value[a..z], ru, mut w)
+        }
+    }
+    if f.dense_n > 0 && gather_two(f.dense_slot, w, mut f.part, mut f.part2) {
+        solve_l(f.dense, mut f.part)
+        solve_l(f.dense, mut f.part2)
+        for k in 0..f.dense_n {
+            w[2 * f.dense_slot[k].to_u64()] = f.part[k]
+            w[2 * f.dense_slot[k].to_u64() + 1] = f.part2[k]
+        }
+    }
+    // R
+    for t in 0..f.r_slot.len() {
+        let (from, to) = (f.r_start[t], f.r_start[t + 1])
+        let s = dot_two(f.r_index[from..to], f.r_value[from..to], w)
+        let p = 2 * f.r_slot[t].to_u64()
+        std.simd.f64x2.store_slice(std.simd.f64x2.add(s, std.simd.f64x2.load_slice(w, p)), mut w, p)
+    }
+    f.spike_idx.clear()
+    f.spike_val.clear()
+    for i in 0..m {
+        let v = w[2 * i]
+        if v.abs() > DROP {
+            f.spike_idx.push(i.to_u32())
+            f.spike_val.push(v)
+        }
+    }
+    // U
+    let k = f.order.len()
+    while k > 0 {
+        if k == f.dense_at + f.dense_n && f.dense_n > 0 {
+            k = f.dense_at
+            let slots = f.order[k..k + f.dense_n]
+            if gather_two(slots, w, mut f.part, mut f.part2) {
+                solve_u(f.dense, f.dense_inv, mut f.part)
+                solve_u(f.dense, f.dense_inv, mut f.part2)
+                for q in 0..f.dense_n {
+                    if slots[q] == NONE { continue }
+                    let ru = slots[q].to_u64()
+                    w[2 * ru] = f.part[q]
+                    w[2 * ru + 1] = f.part2[q]
+                    let a = f.uc_start[ru]
+                    let z = f.uc_mid[ru]
+                    if z > a { axpy_two(f.uc_index[a..z], f.uc_value[a..z], ru, mut w) }
+                }
+            }
+            continue
+        }
+        k -= 1
+        if f.order[k] == NONE { continue }
+        let ru = f.order[k].to_u64()
+        let a = f.uc_start[ru]
+        let z = f.uc_end[ru]
+        // Nothing to do for a slack.
+        if z == a && f.pivot[ru] == 1.0 { continue }
+        if w[2 * ru].abs() <= DROP && w[2 * ru + 1].abs() <= DROP { continue }
+        let v = std.simd.f64x2.div(std.simd.f64x2.load_slice(w, 2 * ru), std.simd.f64x2.splat(f.pivot[ru]))
+        std.simd.f64x2.store_slice(v, mut w, 2 * ru)
+        axpy_two(f.uc_index[a..z], f.uc_value[a..z], ru, mut w)
+    }
+    x.idx.clear()
+    y.idx.clear()
+    let (nx, ny) = (0u64, 0u64)
+    for i in 0..m {
+        let (a, b) = (w[2 * i], w[2 * i + 1])
+        w[2 * i] = 0.0
+        w[2 * i + 1] = 0.0
+        x.val[i] = if a.abs() > DROP { a } else { 0.0 }
+        y.val[i] = if b.abs() > DROP { b } else { 0.0 }
+        if a.abs() > DROP { nx += 1 }
+        if b.abs() > DROP { ny += 1 }
+    }
+    x.packed = false
+    x.count = nx
+    y.packed = false
+    y.count = ny
+    f.pair = move w
+}
+
+/// `w[index[k]] -= w[r] * value[k]`, for pairs of values.
+@inline priv fn axpy_two(index: [u32], value: [f64], r: u64, mut w: [f64]) {
+    let v = std.simd.f64x2.neg(std.simd.f64x2.load_slice(w, 2 * r))
+    for k in 0..index.len() {
+        let i = 2 * index[k].to_u64()
+        std.simd.f64x2.store_slice(std.simd.f64x2.fma(v, std.simd.f64x2.splat(value[k]), std.simd.f64x2.load_slice(w, i)), mut w, i)
+    }
+}
+
+/// Like `dot`, for pairs of values.
+@inline priv fn dot_two(index: [u32], value: [f64], w: [f64]) -> simd<f64, 2> {
+    let a = std.simd.f64x2.splat(0.0)
+    let b = a
+    let c = a
+    let n = index.len()
+    let k: u64 = 0
+    while k + 3 <= n {
+        a = std.simd.f64x2.fma(std.simd.f64x2.splat(value[k]), std.simd.f64x2.load_slice(w, 2 * index[k].to_u64()), a)
+        b = std.simd.f64x2.fma(std.simd.f64x2.splat(value[k + 1]), std.simd.f64x2.load_slice(w, 2 * index[k + 1].to_u64()), b)
+        c = std.simd.f64x2.fma(std.simd.f64x2.splat(value[k + 2]), std.simd.f64x2.load_slice(w, 2 * index[k + 2].to_u64()), c)
+        k += 3
+    }
+    while k < n {
+        a = std.simd.f64x2.fma(std.simd.f64x2.splat(value[k]), std.simd.f64x2.load_slice(w, 2 * index[k].to_u64()), a)
+        k += 1
+    }
+    std.simd.f64x2.add(std.simd.f64x2.add(a, b), c)
+}
+
+/// Like `gather`, for pairs of values.
+priv fn gather_two(slots: [u32], w: [f64], mut one: Vec<f64>, mut two: Vec<f64>) -> bool {
+    one.clear()
+    two.clear()
+    let some = false
+    for s in slots {
+        let v = if s == NONE { 0.0 } else { w[2 * s.to_u64()] }
+        let u = if s == NONE { 0.0 } else { w[2 * s.to_u64() + 1] }
+        if v != 0.0 || u != 0.0 { some = true }
+        one.push(v)
+        two.push(u)
+    }
+    some
+}
+
 /// Solves `B^T y = x` in place. With `keep`, saves what `update` needs when `x` was the unit
-/// vector of the slot that leaves.
+/// vector of the slot that leaves. A result with many nonzeros may come without a list of them.
 pub fn Factor.btran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
     // U
     if go_hyper(x, expect) {
@@ -843,7 +1324,32 @@ pub fn Factor.btran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
         let k: u64 = 0
         if x.packed && x.idx.len() == 1 { k = f.place[x.idx[0].to_u64()] }
         x.idx.clear()
+        let (from, to) = (f.dense_at, f.dense_at + f.dense_n)
+        if k > from && k < to { k = from }
         while k < f.order.len() {
+            if k == from && to > from {
+                k = to
+                let slots = f.order[from..to]
+                if gather(slots, x.val, mut f.part) {
+                    solve_ut(f.dense, f.dense_inv, mut f.part)
+                    for q in 0..f.dense_n {
+                        let r = slots[q]
+                        if r == NONE { continue }
+                        let ru = r.to_u64()
+                        let v = f.part[q]
+                        if v.abs() > DROP {
+                            x.val[ru] = v
+                            x.idx.push(r)
+                            let a = f.ur_mid[ru]
+                            let z = f.ur_end[ru]
+                            axpy_neg(f.ur_index[a..z], f.ur_value[a..z], v, mut x.val)
+                        } else {
+                            x.val[ru] = 0.0
+                        }
+                    }
+                }
+                continue
+            }
             let r = f.order[k]
             k += 1
             if r == NONE { continue }
@@ -885,7 +1391,20 @@ pub fn Factor.btran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
         solve_hyper(f.lr_start, f.lr_end, f.lr_index, f.lr_value, .None, mut x, mut f.mark, mut f.stack, mut f.stack_at, mut f.post)
         return
     }
-    let k = f.l_rows.len()
+    if f.dense_n > 0 && gather(f.dense_slot, x.val, mut f.part) {
+        solve_lt(f.dense, mut f.part)
+        for q in 0..f.dense_n {
+            let ru = f.dense_slot[q].to_u64()
+            let v = f.part[q]
+            x.val[ru] = v
+            if v.abs() > DROP {
+                let a = f.lr_start[ru]
+                let z = f.lr_mid[ru]
+                axpy_neg(f.lr_index[a..z], f.lr_value[a..z], v, mut x.val)
+            }
+        }
+    }
+    let k = f.dense_lr
     while k > 0 {
         k -= 1
         let ru = f.l_rows[k].to_u64()
@@ -896,12 +1415,27 @@ pub fn Factor.btran(mut f: Factor, mut x: SVec, expect: f64, keep: bool) {
             axpy_neg(f.lr_index[a..z], f.lr_value[a..z], v, mut x.val)
         }
     }
-    x.repack(DROP)
+    x.settle(DROP)
 }
 
 // ---------------------------------------------------------------------------
 // Updating
 // ---------------------------------------------------------------------------
+
+/// Takes entry `k` out of vector `j`, which has two parts that meet at `mid[j]`.
+@inline priv fn remove_entry(mut index: Vec<u32>, mut value: Vec<f64>, k: u64, mut mid: Vec<u64>, mut end: Vec<u64>, j: u64) {
+    let hole = k
+    if k < mid[j] {
+        mid[j] -= 1
+        hole = mid[j]
+        index[k] = index[hole]
+        value[k] = value[hole]
+    }
+    let last = end[j] - 1
+    index[hole] = index[last]
+    value[hole] = value[last]
+    end[j] = last
+}
 
 /// Replaces the column at slot `p` by the column of the last `ftran` with `keep`. The last `btran`
 /// with `keep` must have been of slot `p`. Returns the relative error of the new pivot against
@@ -913,20 +1447,15 @@ pub fn Factor.update(mut f: Factor, p: u32, alpha: f64) -> f64 {
         let j = f.ur_index[q].to_u64()
         let k = f.uc_start[j]
         while f.uc_index[k] != p { k += 1 }
-        let last = f.uc_end[j] - 1
-        f.uc_index[k] = f.uc_index[last]
-        f.uc_value[k] = f.uc_value[last]
-        f.uc_end[j] = last
+        remove_entry(mut f.uc_index, mut f.uc_value, k, mut f.uc_mid, mut f.uc_end, j)
     }
     f.ur_end[pu] = f.ur_start[pu]
+    f.ur_mid[pu] = f.ur_start[pu]
     for q in f.uc_start[pu]..f.uc_end[pu] {
         let i = f.uc_index[q].to_u64()
         let k = f.ur_start[i]
         while f.ur_index[k] != p { k += 1 }
-        let last = f.ur_end[i] - 1
-        f.ur_index[k] = f.ur_index[last]
-        f.ur_value[k] = f.ur_value[last]
-        f.ur_end[i] = last
+        remove_entry(mut f.ur_index, mut f.ur_value, k, mut f.ur_mid, mut f.ur_end, i)
     }
 
     // The row eta that clears what is left of row p.
@@ -974,6 +1503,7 @@ pub fn Factor.update(mut f: Factor, p: u32, alpha: f64) -> f64 {
                 f.ur_index.push(0)
                 f.ur_value.push(0.0)
             }
+            f.ur_mid[iu] = f.ur_mid[iu] - f.ur_start[iu] + to
             f.ur_start[iu] = to
             f.ur_end[iu] = to + used
             f.ur_cap[iu] = cap
@@ -984,8 +1514,10 @@ pub fn Factor.update(mut f: Factor, p: u32, alpha: f64) -> f64 {
         f.ur_end[iu] = at + 1
     }
     f.uc_start[pu] = from
+    f.uc_mid[pu] = from
     f.uc_end[pu] = f.uc_index.len()
     f.order[f.place[pu]] = NONE
+    if f.place[pu] >= f.dense_at && f.place[pu] < f.dense_at + f.dense_n { f.dense_inv[f.place[pu] - f.dense_at] = 0.0 }
     f.place[pu] = f.order.len()
     f.order.push(p)
     f.updates += 1
@@ -1024,6 +1556,13 @@ pub fn Factor.take_from(mut f: Factor, from: Factor) {
         f.lr_value = from.lr_value.clone()
         f.l_cols = from.l_cols.clone()
         f.l_rows = from.l_rows.clone()
+        f.lr_mid = from.lr_mid.clone()
+        f.dense_n = from.dense_n
+        f.dense = from.dense.clone()
+        f.dense_slot = from.dense_slot.clone()
+        f.dense_at = from.dense_at
+        f.dense_l = from.dense_l
+        f.dense_lr = from.dense_lr
     }
     f.r_slot = from.r_slot.clone()
     f.r_start = from.r_start.clone()
@@ -1039,6 +1578,9 @@ pub fn Factor.take_from(mut f: Factor, from: Factor) {
     f.ur_cap = from.ur_cap.clone()
     f.ur_index = from.ur_index.clone()
     f.ur_value = from.ur_value.clone()
+    f.dense_inv = from.dense_inv.clone()
+    f.uc_mid = from.uc_mid.clone()
+    f.ur_mid = from.ur_mid.clone()
     f.order = from.order.clone()
     f.place = from.place.clone()
     f.updates = from.updates
@@ -1047,5 +1589,5 @@ pub fn Factor.take_from(mut f: Factor, from: Factor) {
 /// Whether the factors have grown enough that rebuilding them pays.
 pub fn Factor.is_stale(f: Factor) -> bool {
     let fill = f.r_index.len() + f.uc_index.len() + f.l_index.len() + f.m
-    f.updates >= 100 || (f.updates >= 20 && fill > 3 * f.base_fill + 1000)
+    f.updates >= 150 || (f.updates >= 20 && fill > 3 * f.base_fill + 1000)
 }

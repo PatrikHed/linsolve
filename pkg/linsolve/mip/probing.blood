@@ -1,0 +1,147 @@
+/// Probing: what follows from setting a binary to zero, and from setting it to one.
+namespace linsolve.mip
+
+/// The bounds a probe left on the columns it reached.
+priv struct Reach {
+    pub cols: Vec<u32>
+    pub lower: Vec<f64>
+    pub upper: Vec<f64>
+}
+
+/// Tries both values of the binaries at the root. A value that cannot be is ruled out, bounds that
+/// follow from both values hold always, and a continuous bound that differs between them becomes one
+/// that depends on the binary. Returns `false` when the problem has no solution.
+pub fn probe_binaries(mut s: Solver) -> bool {
+    let n = s.p.col_count()
+    let list: Vec<(u32, u32)> = []
+    for j in 0..n {
+        if s.p.integer[j] && s.dom.upper[j] - s.dom.lower[j] == 1.0 { list.push((s.down_locks[j] + s.up_locks[j], j.to_u32())) }
+    }
+    list.sort_by { (a: (u32, u32), b: (u32, u32)) -> Ordering => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let stop = s.dom.work + 1_000_000 / (1 + 3 * s.o.depth) + 10 * s.p.cols.nonzeros()
+    // Where a column is in the list of the last probe down.
+    let place: Vec<u32> = Vec.filled(n, linsolve.lp.NONE)
+    s.dom.creep = 1e-3
+    let fine = for e in list {
+        if s.dom.work > stop || s.out_of_time() { break true }
+        let c = e.1
+        let j = c.to_u64()
+        let lo = s.dom.lower[j]
+        if s.dom.upper[j] == lo { continue }
+        let down = reach(mut s, c, true, lo)
+        let up = reach(mut s, c, false, lo + 1.0)
+        if down is .None && up is .None { break false }
+        if down is .None { s.dom.tighten(s.p, c, false, lo + 1.0) }
+        if up is .None { s.dom.tighten(s.p, c, true, lo) }
+        if down is .Some(a) { if up is .Some(b) { combine(mut s, c, a, b, mut place) } }
+        if s.dom.trail.len() > 0 {
+            if !s.dom.propagate(s.p, s.rows) { break false }
+            s.dom.trail.clear()
+        }
+    } else { true }
+    s.dom.creep = 0.05
+    if fine { s.dom.recount(s.p) }
+    fine
+}
+
+/// Sets one bound, follows it, and undoes it all. `None` when that leaves nothing.
+priv fn reach(mut s: Solver, c: u32, is_upper: bool, value: f64) -> Option<Reach> {
+    s.dom.tighten(s.p, c, is_upper, value)
+    let r: Option<Reach> = .None
+    if s.dom.propagate(s.p, s.rows) {
+        let cols = [t.col for t in s.dom.trail if t.col != c]
+        cols.sort()
+        cols.dedup()
+        r = .Some(Reach { lower: [s.dom.lower[k.to_u64()] for k in cols], upper: [s.dom.upper[k.to_u64()] for k in cols], cols: move cols })
+    }
+    s.dom.undo_to(s.p, 0)
+    r
+}
+
+/// Uses what the two probes of column `c` found.
+priv fn combine(mut s: Solver, c: u32, down: Reach, up: Reach, mut place: Vec<u32>) {
+    for k in 0..down.cols.len() { place[down.cols[k].to_u64()] = k.to_u32() }
+    let base = s.dom.lower[c.to_u64()]
+    for k in 0..up.cols.len() {
+        let x = up.cols[k]
+        let j = x.to_u64()
+        let q = place[j]
+        place[j] = linsolve.lp.NONE
+        let (lo, hi) = if q == linsolve.lp.NONE { (s.dom.lower[j], s.dom.upper[j]) } else { (down.lower[q.to_u64()], down.upper[q.to_u64()]) }
+        depend(mut s, c, base, x, (lo, up.lower[k]), (hi, up.upper[k]))
+        if q == linsolve.lp.NONE { continue }
+        s.dom.tighten(s.p, x, false, std.f64.min(lo, up.lower[k]))
+        s.dom.tighten(s.p, x, true, std.f64.max(hi, up.upper[k]))
+    }
+    for k in 0..down.cols.len() {
+        let x = down.cols[k]
+        let j = x.to_u64()
+        if place[j] == linsolve.lp.NONE { continue }
+        place[j] = linsolve.lp.NONE
+        depend(mut s, c, base, x, (down.lower[k], s.dom.lower[j]), (down.upper[k], s.dom.upper[j]))
+    }
+}
+
+/// Notes the bounds of the continuous column `x` that binary `c` decides; each pair has the bound
+/// when `c` is at `base` and the one when it is not.
+priv fn depend(mut s: Solver, c: u32, base: f64, x: u32, lower: (f64, f64), upper: (f64, f64)) {
+    let j = x.to_u64()
+    if s.p.integer[j] { return }
+    let (a, b) = upper
+    if a.is_finite() && b.is_finite() && (a - b).abs() > 1e-6 * std.f64.max(1.0, std.f64.max(a.abs(), b.abs())) {
+        note_bound(mut s.upper_by[j], VarBound { y: c, slope: b - a, base: a - base * (b - a) })
+    }
+    let (a, b) = lower
+    if a.is_finite() && b.is_finite() && (a - b).abs() > 1e-6 * std.f64.max(1.0, std.f64.max(a.abs(), b.abs())) {
+        note_bound(mut s.lower_by[j], VarBound { y: c, slope: b - a, base: a - base * (b - a) })
+    }
+}
+
+/// The most integer columns to remember for one bound.
+priv const MOST_BOUNDS: u64 = 16
+
+priv fn note_bound(mut list: Vec<VarBound>, b: VarBound) { if list.len() < MOST_BOUNDS { list.push(b) } }
+
+/// Finds columns whose bounds follow another, integer, column from rows with two columns.
+pub fn find_var_bounds(mut s: Solver) {
+    for i in 0..s.rows.len() {
+        let k = s.rows.start[i]
+        if s.rows.start[i + 1] - k != 2 { continue }
+        for side in 0..2u64 {
+            let x = s.rows.index[k + side].to_u64()
+            let y = s.rows.index[k + 1 - side]
+            if s.p.integer[x] || !s.p.integer[y.to_u64()] { continue }
+            let a = s.rows.value[k + side]
+            let b = s.rows.value[k + 1 - side]
+            // a x + b y <= hi and a x + b y >= lo.
+            for z in 0..2u64 {
+                let rhs = if z == 0 { s.p.row_upper[i] } else { s.p.row_lower[i] }
+                if rhs.is_infinite() { continue }
+                let vb = VarBound { y, slope: -b / a, base: rhs / a }
+                if (a > 0.0) == (z == 0) { note_bound(mut s.upper_by[x], vb) } else { note_bound(mut s.lower_by[x], vb) }
+            }
+        }
+    }
+}
+
+/// Chooses for each column the dependent bounds that are tightest at `sep.x`.
+priv fn choose_var_bounds(s: Solver, mut sep: Separator) {
+    for j in 0..sep.n {
+        if s.p.integer[j] { continue }
+        sep.upper_by[j] = tightest(s.upper_by[j], sep.x, 1.0)
+        sep.lower_by[j] = tightest(s.lower_by[j], sep.x, -1.0)
+    }
+}
+
+priv fn tightest(list: Vec<VarBound>, x: Vec<f64>, sign: f64) -> Option<VarBound> {
+    let best: Option<VarBound> = .None
+    let least: f64 = INF
+    for b in list {
+        let v = sign * (b.slope * x[b.y.to_u64()] + b.base)
+        if v < least - 1e-9 {
+            least = v
+            best = .Some(b)
+        }
+    }
+    best
+}

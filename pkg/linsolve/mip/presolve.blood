@@ -121,10 +121,13 @@ pub fn presolve(p: linsolve.lp.Problem) -> Presolved {
         scan_cols(mut w)
         if w.infeasible { break }
         for i in 0..m { if w.row_alive[i] && w.rows[i].len() == 2 && !w.infeasible { substitute_doubleton(mut w, i) } }
-        if w.linear { for i in 0..m { if w.row_alive[i] && w.rows[i].len() > 2 { substitute_free(mut w, i) } } }
+        for i in 0..m {
+            if !w.row_alive[i] || w.rows[i].len() <= 2 { continue }
+            if w.linear { substitute_free(mut w, i) } else { join_forced(mut w, i) }
+        }
         if round == 0 || w.changes > 0 {
             merge_parallel_rows(mut w)
-            if !w.linear { drop_dominated_twins(mut w) }
+            if !w.linear { drop_dominated(mut w) }
         }
         if w.changes == 0 { break }
     }
@@ -440,6 +443,7 @@ priv fn scan_cols(mut w: Work) {
     let down: Vec<u32> = Vec.filled(n, 0)
     let up: Vec<u32> = Vec.filled(n, 0)
     let where: Vec<u32> = Vec.filled(n, 0)
+    let tried: Vec<bool> = Vec.filled(w.rows.len(), false)
     for i in 0..w.rows.len() {
         if !w.row_alive[i] { continue }
         for e in w.rows[i] {
@@ -467,22 +471,45 @@ priv fn scan_cols(mut w: Work) {
             fix_col(mut w, j, hi)
             continue
         }
-        if w.count[j] == 1 && !w.integer[j] && w.row_alive[where[j].to_u64()] { absorb_slack(mut w, j, where[j].to_u64()) }
+        let i = where[j].to_u64()
+        if w.count[j] == 1 && !w.integer[j] && w.row_alive[i] && !tried[i] {
+            tried[i] = true
+            absorb_slack(mut w, i)
+        }
     }
 }
 
 /// A continuous column that appears only in one equation is that row's slack: its bounds become the
-/// row's sides.
-priv fn absorb_slack(mut w: Work, j: u64, i: u64) {
-    let b = w.row_upper[i]
-    if w.row_lower[i] != b || w.rows[i].len() < 2 { return }
-    let a: f64 = 0.0
+/// row's sides. When the row has several such columns, one whose bounds never matter is best, as then
+/// neither does the row.
+priv fn absorb_slack(mut w: Work, i: u64) {
+    if w.rows[i].len() < 2 { return }
     let top: f64 = 0.0
-    for e in w.rows[i] {
-        top = std.f64.max(top, e.val.abs())
-        if e.col.to_u64() == j { a = e.val }
+    for e in w.rows[i] { top = std.f64.max(top, e.val.abs()) }
+    let span = span_of(w, i)
+    let pick = Entry { col: linsolve.lp.NONE, val: 0.0 }
+    let free = for e in w.rows[i] {
+        let j = e.col.to_u64()
+        if w.count[j] != 1 || w.lower[j] == w.upper[j] || w.integer[j] || e.val.abs() < 1e-3 * top { continue }
+        let (lo, hi) = implied_by(w, i, e, span)
+        if lo >= w.lower[j] - TOL && hi <= w.upper[j] + TOL {
+            pick = e
+            break true
+        }
+        if pick.col == linsolve.lp.NONE { pick = e }
+    } else { false }
+    if pick.col == linsolve.lp.NONE { return }
+    let j = pick.col.to_u64()
+    let a = pick.val
+    if free && w.cost[j] != 0.0 && (w.row_lower[i] == -INF || w.row_upper[i] == INF) {
+        // Only the row stops the column, so the row binds.
+        let side = if (w.cost[j] > 0.0) == (a > 0.0) { w.row_lower[i] } else { w.row_upper[i] }
+        if side.is_infinite() { return }
+        w.row_lower[i] = side
+        w.row_upper[i] = side
     }
-    if a.abs() < 1e-3 * top || a == 0.0 { return }
+    let b = w.row_upper[i]
+    if w.row_lower[i] != b { return }
     if w.linear { w.steps.push(.Slack { row: i.to_u32(), col: j.to_u32(), coef: a, cost: w.cost[j] }) }
     let from = w.terms.len()
     let kept: Vec<Entry> = []
@@ -549,9 +576,16 @@ priv fn substitute_doubleton(mut w: Work, i: u64) {
         w.steps.push(.Pair { row: i.to_u32(), gone: x.col, stay: y.col, coef: x.val, slope, cost: w.cost[xj], lower, upper, from, to })
     }
     drop_row(mut w, i)
+    follow(mut w, x.col, y.col, base, slope)
+}
+
+/// Puts `base + slope * y` in the place of column `x` everywhere.
+priv fn follow(mut w: Work, x: u32, y: u32, base: f64, slope: f64) {
+    let xj = x.to_u64()
+    let yj = y.to_u64()
     let from = w.terms.len()
-    w.terms.push(Entry { col: y.col, val: slope })
-    w.removed.push(Removed { col: x.col, base, from, to: from + 1 })
+    w.terms.push(Entry { col: y, val: slope })
+    w.removed.push(Removed { col: x, base, from, to: from + 1 })
     w.offset += w.cost[xj] * base
     w.cost[yj] += w.cost[xj] * slope
     w.col_alive[xj] = false
@@ -562,8 +596,8 @@ priv fn substitute_doubleton(mut w: Work, i: u64) {
         let at_x = linsolve.lp.NONE.to_u64()
         let at_y = at_x
         for k in 0..w.rows[ru].len() {
-            if w.rows[ru][k].col == x.col { at_x = k }
-            if w.rows[ru][k].col == y.col { at_y = k }
+            if w.rows[ru][k].col == x { at_x = k }
+            if w.rows[ru][k].col == y { at_y = k }
         }
         if at_x == linsolve.lp.NONE.to_u64() { continue }
         let a = w.rows[ru][at_x].val
@@ -571,7 +605,7 @@ priv fn substitute_doubleton(mut w: Work, i: u64) {
         w.row_upper[ru] -= a * base
         w.dirty[ru] = true
         if at_y == linsolve.lp.NONE.to_u64() {
-            w.rows[ru][at_x] = Entry { col: y.col, val: a * slope }
+            w.rows[ru][at_x] = Entry { col: y, val: a * slope }
             w.cols[yj].push(r)
             w.count[yj] += 1
             continue
@@ -587,49 +621,70 @@ priv fn substitute_doubleton(mut w: Work, i: u64) {
     }
 }
 
+/// Looks for a column with two values in equation `i` that leaves the others no choice: with one value
+/// all of them have to be at the end that makes the row smallest, with the other at the end that
+/// makes it largest. They then follow that column.
+priv fn join_forced(mut w: Work, i: u64) {
+    let b = w.row_upper[i]
+    if w.row_lower[i] != b { return }
+    let (lo, hi) = activity(w, i)
+    if lo == -INF || hi == INF { return }
+    let least: f64 = 1.0
+    for e in w.rows[i] { least = std.f64.min(least, e.val.abs()) }
+    let tol = TOL * std.f64.max(least, 1e-6 * b.abs())
+    // With the column at one end, the others have to make up all of their range.
+    let lead = for e in w.rows[i] {
+        let j = e.col.to_u64()
+        if !w.integer[j] || w.upper[j] - w.lower[j] != 1.0 { continue }
+        let size = e.val.abs()
+        if (b - (lo + size)).abs() <= tol && (b - (hi - size)).abs() <= tol { break e }
+    } else { return }
+    let j = lead.col.to_u64()
+    let row = w.rows[i].clone()
+    drop_row(mut w, i)
+    for e in row {
+        if e.col == lead.col { continue }
+        let k = e.col.to_u64()
+        // The largest `lead` goes with the smallest rest when their signs agree.
+        let same = (e.val > 0.0) == (lead.val > 0.0)
+        let range = w.upper[k] - w.lower[k]
+        if range <= TOL { continue }
+        let slope = if same { -range } else { range }
+        let from = if same { w.upper[k] } else { w.lower[k] }
+        follow(mut w, e.col, lead.col, from - slope * w.lower[j], slope)
+    }
+}
+
 /// Removes a column whose bounds equation `i` implies, by putting the equation in its place in the
-/// column's few other rows. Only when that makes the problem no denser.
+/// column's few other rows. Only when that makes the problem hardly any denser.
 priv fn substitute_free(mut w: Work, i: u64) {
     let b = w.row_upper[i]
     if w.row_lower[i] != b { return }
-    // The activity's finite parts, and how many infinite ones each end has.
-    let lo: f64 = 0.0
-    let hi: f64 = 0.0
-    let lo_inf: u64 = 0
-    let hi_inf: u64 = 0
     let top: f64 = 0.0
-    for e in w.rows[i] {
-        let (p, q) = ends(w, e)
-        if p == -INF { lo_inf += 1 } else { lo += p }
-        if q == INF { hi_inf += 1 } else { hi += q }
-        top = std.f64.max(top, e.val.abs())
-    }
+    for e in w.rows[i] { top = std.f64.max(top, e.val.abs()) }
+    let span = span_of(w, i)
     let best = Entry { col: linsolve.lp.NONE, val: 0.0 }
-    let fewest: u64 = 5
-    for e in w.rows[i] {
+    let fewest: u64 = SUBSTITUTE_MOST + 1
+    for k in 0..w.rows[i].len() {
+        let e = w.rows[i][k]
         let j = e.col.to_u64()
         let count = w.count[j]
         if count < 2 || count >= fewest || e.val.abs() < 0.01 * top { continue }
-        // What the other columns leave for this one.
-        let (p, q) = ends(w, e)
-        let rest_lo = if lo_inf == 0 { lo - p } else if lo_inf == 1 && p == -INF { lo } else { -INF }
-        let rest_hi = if hi_inf == 0 { hi - q } else if hi_inf == 1 && q == INF { hi } else { INF }
-        let s = (b - rest_hi) / e.val
-        let t = (b - rest_lo) / e.val
-        if std.f64.min(s, t) < w.lower[j] - TOL || std.f64.max(s, t) > w.upper[j] + TOL { continue }
         let others = w.rows[i].len() - 1
-        if (count - 1) * others > others + count + 10 {
-            // Entries that the other rows already have cost nothing.
-            if new_entries(mut w, i, j) > others + count + 10 { continue }
-        }
+        let (lo, hi) = implied_by(w, i, e, span)
+        if lo < w.lower[j] - TOL || hi > w.upper[j] + TOL { continue }
+        // Entries that the other rows already have cost nothing.
+        if (count - 1) * others > others + count + 10 && new_entries(mut w, i, j) > others + count + 10 { continue }
         best = e
         fewest = count
     }
     if best.col == linsolve.lp.NONE { return }
     let j = best.col.to_u64()
     let a = best.val
-    let (from, to) = keep_column(mut w, j, i)
-    w.steps.push(.Free { row: i.to_u32(), col: best.col, coef: a, cost: w.cost[j], from, to })
+    if w.linear {
+        let (from, to) = keep_column(mut w, j, i)
+        w.steps.push(.Free { row: i.to_u32(), col: best.col, coef: a, cost: w.cost[j], from, to })
+    }
     let row = [e for e in w.rows[i] if e.col != best.col]
     let first = w.terms.len()
     for e in row {
@@ -641,6 +696,33 @@ priv fn substitute_free(mut w: Work, i: u64) {
     drop_row(mut w, i)
     w.col_alive[j] = false
     for r in std.mem.take(mut w.cols[j]) { if w.row_alive[r.to_u64()] { add_row(mut w, r, best.col, row, a, b) } }
+}
+
+/// The most rows a column may be in for `substitute_free`.
+priv const SUBSTITUTE_MOST: u64 = 4
+
+/// The finite parts of a row's least and largest activity, and how many infinite ones each has.
+@derive(Copy) priv struct Span { pub lo: f64, pub hi: f64, pub lo_inf: u64, pub hi_inf: u64 }
+
+priv fn span_of(w: Work, i: u64) -> Span {
+    let s = Span { lo: 0.0, hi: 0.0, lo_inf: 0, hi_inf: 0 }
+    for e in w.rows[i] {
+        let (p, q) = ends(w, e)
+        if p == -INF { s.lo_inf += 1 } else { s.lo += p }
+        if q == INF { s.hi_inf += 1 } else { s.hi += q }
+    }
+    s
+}
+
+/// The bounds that row `i` puts on the column of its entry `e`.
+priv fn implied_by(w: Work, i: u64, e: Entry, s: Span) -> (f64, f64) {
+    // What the other columns leave for this one.
+    let (p, q) = ends(w, e)
+    let rest_lo = if s.lo_inf == 0 { s.lo - p } else if s.lo_inf == 1 && p == -INF { s.lo } else { -INF }
+    let rest_hi = if s.hi_inf == 0 { s.hi - q } else if s.hi_inf == 1 && q == INF { s.hi } else { INF }
+    let least = if w.row_lower[i] == -INF || rest_hi == INF { -INF } else { w.row_lower[i] - rest_hi }
+    let most = if w.row_upper[i] == INF || rest_lo == -INF { INF } else { w.row_upper[i] - rest_lo }
+    if e.val > 0.0 { (least / e.val, most / e.val) } else { (most / e.val, least / e.val) }
 }
 
 /// The least and the most that `e` adds to its row.
@@ -752,52 +834,95 @@ priv fn merge_parallel_rows(mut w: Work) {
     }
 }
 
-/// Of integer columns with the same entries, drops the dearer one when the rows already keep the
-/// cheaper one below its upper bound.
-priv fn drop_dominated_twins(mut w: Work) {
+/// Finds columns that another one can stand in for: moving some of `k` over to `j` breaks no row
+/// and costs nothing. Then `k` can stay at its lower bound, if only rows and not its own upper bound
+/// limit `j`, and else `j` can go to its upper bound, if only rows and not its own lower bound limit
+/// `k`.
+priv fn drop_dominated(mut w: Work) {
     let n = w.cost.len()
-    let hash: Vec<u64> = Vec.filled(n, 0)
-    let implied: Vec<f64> = Vec.filled(n, INF)
+    let start: Vec<u64> = Vec.filled(n + 1, 0)
+    for i in 0..w.rows.len() { if w.row_alive[i] { for e in w.rows[i] { start[e.col.to_u64() + 1] += 1 } } }
+    for j in 0..n { start[j + 1] += start[j] }
+    let at: Vec<u64> = [start[j] for j in 0..n]
+    let entries: Vec<Entry> = Vec.filled(start[n], Entry { col: 0, val: 0.0 })
+    // Which rows a column is in, as bits, and in which of them it takes room or gives some.
+    let takes: Vec<u64> = Vec.filled(n, 0)
+    let gives: Vec<u64> = Vec.filled(n, 0)
+    // The bounds that the rows put on each column.
+    let least: Vec<f64> = Vec.filled(n, -INF)
+    let most: Vec<f64> = Vec.filled(n, INF)
     for i in 0..w.rows.len() {
         if !w.row_alive[i] { continue }
-        let (lo, _) = activity(w, i)
+        let span = span_of(w, i)
+        let bit: u64 = 1 << (mix(i, 7) % 64)
         for e in w.rows[i] {
             let j = e.col.to_u64()
-            hash[j] = mix(hash[j], mix(i, e.val.to_bits()))
-            if e.val > 0.0 && w.row_upper[i] < INF && lo > -INF {
-                implied[j] = std.f64.min(implied[j], w.lower[j] + (w.row_upper[i] - lo) / e.val)
-            }
+            entries[at[j]] = Entry { col: i.to_u32(), val: e.val }
+            at[j] += 1
+            if (if e.val > 0.0 { w.row_upper[i] < INF } else { w.row_lower[i] > -INF }) { takes[j] = takes[j] | bit }
+            if (if e.val > 0.0 { w.row_lower[i] > -INF } else { w.row_upper[i] < INF }) { gives[j] = gives[j] | bit }
+            let (lo, hi) = implied_by(w, i, e, span)
+            least[j] = std.f64.max(least[j], lo)
+            most[j] = std.f64.min(most[j], hi)
         }
     }
-    let seen: Map<u64, u32> = Map.new()
+    let value: Vec<f64> = Vec.filled(w.rows.len(), 0.0)
+    let work: u64 = 20_000_000 + 5 * start[n]
     for j in 0..n {
-        if !w.col_alive[j] || !w.integer[j] || w.count[j] == 0 { continue }
-        let .Some(first) = seen.lookup(hash[j]) else {
-            seen.insert(hash[j], j.to_u32())
-            continue
+        if !w.col_alive[j] || w.lower[j] == w.upper[j] || start[j] == start[j + 1] { continue }
+        // Each column that `j` can stand in for is in every row where `j` takes room.
+        let row = linsolve.lp.NONE.to_u64()
+        for k in start[j]..start[j + 1] {
+            let i = entries[k].col.to_u64()
+            let tight = if entries[k].val > 0.0 { w.row_upper[i] < INF } else { w.row_lower[i] > -INF }
+            if tight && (row == linsolve.lp.NONE.to_u64() || w.rows[i].len() < w.rows[row].len()) { row = i }
         }
-        let k = first.to_u64()
-        if !w.col_alive[k] || !same_column(w, j, k) { continue }
-        let cheap = if w.cost[j] < w.cost[k] { j } else { k }
-        let dear = if cheap == j { k } else { j }
-        if w.lower[dear] == -INF || w.upper[cheap] < (implied[cheap] + INT_TOL).floor() { continue }
-        fix_col(mut w, dear, w.lower[dear])
-        seen.insert(hash[j], cheap.to_u32())
+        if row == linsolve.lp.NONE.to_u64() { continue }
+        if w.rows[row].len() > work { return }
+        work -= w.rows[row].len()
+        let open_top = w.upper[j] >= if w.integer[j] { (most[j] + INT_TOL).floor() } else { most[j] - TOL }
+        let ready = false
+        let others: Vec<u32> = []
+        for e in w.rows[row] {
+            let k = e.col.to_u64()
+            if k == j || w.cost[j] > w.cost[k] || takes[j] & ~takes[k] != 0 || gives[k] & ~gives[j] != 0 { continue }
+            if w.integer[j] && !w.integer[k] || w.lower[k] == w.upper[k] { continue }
+            if open_top && w.lower[k] > -INF || w.lower[k] <= least[k] + TOL && w.upper[j] < INF && w.integer[j] == w.integer[k] { others.push(e.col) }
+        }
+        for other in others {
+            let k = other.to_u64()
+            if !ready { for p in start[j]..start[j + 1] { value[entries[p].col.to_u64()] = entries[p].val } }
+            ready = true
+            let size = start[k + 1] - start[k] + start[j + 1] - start[j]
+            if size > work { return }
+            work -= size
+            if !stands_in(w, entries[start[j]..start[j + 1]], entries[start[k]..start[k + 1]], mut value) { continue }
+            if open_top && w.lower[k] > -INF {
+                fix_col(mut w, k, w.lower[k])
+            } else {
+                fix_col(mut w, j, w.upper[j])
+                break
+            }
+        }
+        if ready { for p in start[j]..start[j + 1] { value[entries[p].col.to_u64()] = 0.0 } }
     }
 }
 
-priv fn same_column(w: Work, j: u64, k: u64) -> bool {
-    if w.count[j] != w.count[k] { return false }
-    for i in w.cols[j] {
-        let iu = i.to_u64()
-        if !w.row_alive[iu] { continue }
-        let a: f64 = 0.0
-        let b: f64 = 0.0
-        for e in w.rows[iu] {
-            if e.col.to_u64() == j { a = e.val }
-            if e.col.to_u64() == k { b = e.val }
-        }
-        if a != b { return false }
+/// Whether no row minds some of the column with entries `out` going to the one with entries `into`,
+/// which `value` holds by row.
+priv fn stands_in(w: Work, into: [Entry], out: [Entry], mut value: Vec<f64>) -> bool {
+    let fine = for e in out {
+        let i = e.col.to_u64()
+        let d = value[i] - e.val
+        value[i] = 0.0
+        if d > 0.0 && w.row_upper[i] < INF || d < 0.0 && w.row_lower[i] > -INF { break false }
+    } else {
+        for e in into {
+            let i = e.col.to_u64()
+            let d = value[i]
+            if d > 0.0 && w.row_upper[i] < INF || d < 0.0 && w.row_lower[i] > -INF { break false }
+        } else { true }
     }
-    true
+    for e in into { value[e.col.to_u64()] = e.val }
+    fine
 }

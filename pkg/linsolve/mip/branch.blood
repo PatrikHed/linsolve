@@ -150,7 +150,7 @@ pub fn choose_branch(mut s: Solver, z: f64) -> Choice {
     let values: Vec<f64> = [s.lp.value(e.1.to_u64()) for e in list]
     // Strong branching may use a quarter of all iterations, and some more at the start.
     let budget = s.total_iterations / 4 + 5000 / s.team
-    let limit = std.num.max(std.num.min(10 + 2 * s.node_iterations / (s.node_count + 1), 200), 30)
+    let limit = std.num.max(std.num.min(10 + 4 * s.node_iterations / (s.node_count + 1), 500), 100)
     for k in 0..list.len() {
         let (guess, c) = list[k]
         let j = c.to_u64()
@@ -177,10 +177,18 @@ pub fn choose_branch(mut s: Solver, z: f64) -> Choice {
         if dn_dead || up_dead || std.f64.max(dn_bound, up_bound) > z + 1e-6 * std.f64.max(z.abs(), 1.0) { s.telling_probes += 1.0 }
         note_effect(mut s, j, false, dn_inferred, dn_dead)
         note_effect(mut s, j, true, up_inferred, up_dead)
+        if (dn_dead || up_dead) && s.swaps.len() > 0 {
+            // What closed the side may be the order that branching on this column asks for, so the
+            // other bound holds only below a branch on it.
+            s.sync()
+            return Choice { col: c, value: v, down: if dn_dead { INF } else { dn_bound }, up: if up_dead { INF } else { up_bound } }
+        }
         if dn_dead || up_dead {
             // One side is closed, so the other bound holds here.
+            let mark = s.dom.trail.len()
             if dn_dead { s.dom.tighten(s.p, c, false, v.ceil()) }
             if up_dead { s.dom.tighten(s.p, c, true, v.floor()) }
+            s.note_found(mark)
             if dn_dead && up_dead { s.dom.failed = true }
             return Choice { col: linsolve.lp.NONE, value: 0.0, down: -INF, up: -INF }
         }
@@ -207,7 +215,9 @@ pub fn Solver.is_flat(s: Solver) -> bool { s.telling_probes < 0.1 * s.probes - 1
 priv fn probe(mut s: Solver, c: u32, is_upper: bool, value: f64, limit: u64) -> (f64, bool, u64) {
     let mark = s.dom.trail.len()
     s.dom.tighten(s.p, c, is_upper, value)
+    s.path.push(c)
     let dead = !s.settle()
+    s.path.truncate(s.path.len() - 1)
     let inferred = s.dom.trail.len() - mark
     let bound: f64 = -INF
     if !dead {

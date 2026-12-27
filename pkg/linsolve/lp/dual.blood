@@ -9,21 +9,119 @@ namespace linsolve.lp
 pub fn Simplex.dual_simplex(mut s: Simplex, perturb: bool) -> Status {
     if !s.factored || s.factor.is_stale() { s.refactor() }
     if perturb { perturb_costs(mut s) }
-    s.compute_dual()
+    let _ = s.compute_dual()
+    if !needs_phase_one(s) { return dual_loop(mut s, .Two) }
+    let boxed = box_in(mut s)
+    let status = Status.Optimal
     if needs_phase_one(s) {
-        let status = phase_one(mut s)
-        if status != .Optimal { return status }
-        s.compute_dual()
+        status = phase_one(mut s)
+        let _ = s.compute_dual()
     }
+    if status == .Optimal { status = dual_loop(mut s, .Two) }
+    let stranded = false
+    for b in boxed {
+        let j = b.col.to_u64()
+        s.lower[j] = b.lower
+        s.upper[j] = b.upper
+        if s.state[j] != BASIC && s.x[j] != b.lower && s.x[j] != b.upper {
+            s.rest(j)
+            stranded = true
+        }
+    }
+    if status != .Optimal || !stranded { return status }
+    // The row that implies the bound was broken by a hair.
+    let _ = s.compute_dual()
+    status = phase_one(mut s)
+    if status != .Optimal { return status }
+    let _ = s.compute_dual()
     dual_loop(mut s, .Two)
 }
 
-/// Whether some reduced cost has the wrong sign and no opposite bound to flip to.
-priv fn needs_phase_one(s: Simplex) -> bool {
+/// The bounds of a variable before `box_in` changed them.
+@derive(Copy) priv struct Boxed { pub col: u32, pub lower: f64, pub upper: f64 }
+
+/// Gives variables whose reduced cost asks for a bound they do not have the one that the rows imply,
+/// and a little room. That often saves phase one. No feasible point gets there, so none of these
+/// variables rests on such a bound at the end.
+priv fn box_in(mut s: Simplex) -> Vec<Boxed> {
+    let boxed: Vec<Boxed> = []
+    let lower = s.lower.clone()
+    let upper = s.upper.clone()
+    for _ in 0..3u64 {
+        let found = false
+        for i in 0..s.m {
+            // The row and its slack add up to zero.
+            let k = s.n + i
+            let lo = lower[k]
+            let hi = upper[k]
+            let lo_inf: u64 = if lo == -INF { 1 } else { 0 }
+            let hi_inf: u64 = if hi == INF { 1 } else { 0 }
+            if lo_inf == 1 { lo = 0.0 }
+            if hi_inf == 1 { hi = 0.0 }
+            for q in s.ar.start[i]..s.ar.start[i + 1] {
+                let a = s.ar.value[q]
+                let j = s.ar.index[q].to_u64()
+                let p = if a > 0.0 { lower[j] } else { upper[j] }
+                let r = if a > 0.0 { upper[j] } else { lower[j] }
+                if p.is_infinite() { lo_inf += 1 } else { lo += a * p }
+                if r.is_infinite() { hi_inf += 1 } else { hi += a * r }
+            }
+            if lo_inf > 1 && hi_inf > 1 { continue }
+            if imply(mut lower, mut upper, k, 1.0, lo, hi, lo_inf, hi_inf) { found = true }
+            for q in s.ar.start[i]..s.ar.start[i + 1] {
+                if imply(mut lower, mut upper, s.ar.index[q].to_u64(), s.ar.value[q], lo, hi, lo_inf, hi_inf) { found = true }
+            }
+        }
+        if !found { break }
+    }
     for j in 0..s.n + s.m {
         if s.state[j] == BASIC || s.state[j] == FIXED { continue }
         let d = s.d[j]
-        if (d > s.dual_tol && s.lower[j] == -INF) || (d < -s.dual_tol && s.upper[j] == INF) { return true }
+        let old = Boxed { col: j.to_u32(), lower: s.lower[j], upper: s.upper[j] }
+        if d < -s.dual_tol && s.upper[j] == INF && upper[j] < FAR {
+            s.upper[j] = std.f64.max(upper[j], s.lower[j]) + 1e-3 * (1.0 + upper[j].abs())
+        } else if d > s.dual_tol && s.lower[j] == -INF && lower[j] > -FAR {
+            s.lower[j] = std.f64.min(lower[j], s.upper[j]) - 1e-3 * (1.0 + lower[j].abs())
+        } else { continue }
+        boxed.push(old)
+    }
+    boxed
+}
+
+/// Implied bounds from this size on would do more harm than good.
+priv const FAR: f64 = 1e5
+
+/// Works out missing bounds of variable `j`, which has coefficient `a` in a row that sums to zero and
+/// whose finite parts add up to between `lo` and `hi`.
+@inline priv fn imply(mut lower: Vec<f64>, mut upper: Vec<f64>, j: u64, a: f64, lo: f64, hi: f64, lo_inf: u64, hi_inf: u64) -> bool {
+    let l = lower[j]
+    let u = upper[j]
+    if (l != -INF && u != INF) || a.abs() < 1e-3 { return false }
+    let p = if a > 0.0 { l } else { u }
+    let r = if a > 0.0 { u } else { l }
+    let found = false
+    // a x <= -(least of the rest)
+    if r.is_infinite() && (lo_inf == 0 || (lo_inf == 1 && p.is_infinite())) {
+        let rest = if p.is_infinite() { lo } else { lo - a * p }
+        if a > 0.0 { upper[j] = -rest / a } else { lower[j] = -rest / a }
+        found = true
+    }
+    if p.is_infinite() && (hi_inf == 0 || (hi_inf == 1 && r.is_infinite())) {
+        let rest = if r.is_infinite() { hi } else { hi - a * r }
+        if a > 0.0 { lower[j] = -rest / a } else { upper[j] = -rest / a }
+        found = true
+    }
+    found
+}
+
+/// Whether some reduced cost has the wrong sign and no opposite bound to flip to. `correct_dual`
+/// shifts the costs of those that are off by a hair.
+priv fn needs_phase_one(s: Simplex) -> bool {
+    let tol = std.f64.max(s.dual_tol, 1e-6)
+    for j in 0..s.n + s.m {
+        if s.state[j] == BASIC || s.state[j] == FIXED { continue }
+        let d = s.d[j]
+        if (d > tol && s.lower[j] == -INF) || (d < -tol && s.upper[j] == INF) { return true }
     }
     false
 }
@@ -86,6 +184,16 @@ priv fn perturb_costs(mut s: Simplex) {
     s.perturbed = true
 }
 
+/// Gives nonbasic `j` a reduced cost with the right sign. Not zero, and not the same for all, as ties
+/// lead to steps that get nowhere.
+@inline priv fn shift_cost(mut s: Simplex, j: u64) {
+    let by = (1.0 + s.noise[j]) * s.dual_tol
+    let to = if s.state[j] == AT_LOWER { by } else if s.state[j] == AT_UPPER { -by } else { 0.0 }
+    s.cost[j] += to - s.d[j]
+    s.d[j] = to
+    s.shifted = true
+}
+
 /// Puts each nonbasic variable on the bound its reduced cost asks for. Where there is no such
 /// bound, shifts the cost instead.
 priv fn correct_dual(mut s: Simplex) {
@@ -97,37 +205,60 @@ priv fn correct_dual(mut s: Simplex) {
         if d < 0.0 && s.upper[j] < INF {
             if d < -s.dual_tol {
                 s.state[j] = AT_UPPER
+                s.side[j] = -1.0
                 s.x[j] = s.upper[j]
                 continue
             }
         } else if d > 0.0 && s.lower[j] > -INF {
             if d > s.dual_tol {
                 s.state[j] = AT_LOWER
+                s.side[j] = 1.0
                 s.x[j] = s.lower[j]
                 continue
             }
         }
-        if d != 0.0 {
-            s.cost[j] -= d
-            s.d[j] = 0.0
-            s.shifted = true
-        }
+        if d != 0.0 { shift_cost(mut s, j) }
     }
 }
 
+/// Copies the basic variables to the places they have by slot, or their values back.
+priv fn load_basics(mut s: Simplex) {
+    for r in 0..s.m {
+        let j = s.head[r].to_u64()
+        s.x_basic[r] = s.x[j]
+        s.lower_basic[r] = s.lower[j]
+        s.upper_basic[r] = s.upper[j]
+    }
+}
+
+priv fn store_basics(mut s: Simplex) { for r in 0..s.m { s.x[s.head[r].to_u64()] = s.x_basic[r] } }
+
 /// Fresh factors, reduced costs, values and infeasibilities.
 priv fn dual_rebuild(mut s: Simplex) {
+    store_basics(mut s)
     if s.factor.updates > 0 { s.refactor() }
-    s.compute_dual()
+    let _ = s.compute_dual()
     dual_refresh(mut s)
+}
+
+/// Like `dual_rebuild` with the factors there are, if those still solve well. Returns whether they
+/// do. Most solves in a search take a few steps, and new factors would cost more than all of those.
+priv fn dual_recheck(mut s: Simplex) -> bool {
+    if s.wary || s.factor.updates > 60 { return false }
+    store_basics(mut s)
+    if s.compute_dual() > 1e-10 { return false }
+    dual_refresh(mut s)
+    s.adds_up(1e-10)
 }
 
 /// Fresh values and infeasibilities for the reduced costs at hand.
 priv fn dual_refresh(mut s: Simplex) {
     correct_dual(mut s)
     s.compute_primal()
+    load_basics(mut s)
     for r in s.suspects { s.suspected[r.to_u64()] = false }
     s.suspects.clear()
+    s.scan_all = false
     for r in 0..s.m { note_infeasibility(mut s, r) }
     let sum: f64 = 0.0
     for j in 0..s.n + s.m { if s.state[j] != BASIC { sum += s.d[j] * s.x[j] } }
@@ -135,9 +266,10 @@ priv fn dual_refresh(mut s: Simplex) {
 }
 
 @inline priv fn note_infeasibility(mut s: Simplex, r: u64) {
-    let j = s.head[r].to_u64()
-    let x = s.x[j]
-    let gap = if x < s.lower[j] - s.primal_tol { s.lower[j] - x } else if x > s.upper[j] + s.primal_tol { x - s.upper[j] } else { 0.0 }
+    let x = s.x_basic[r]
+    let below = s.lower_basic[r] - x
+    let above = x - s.upper_basic[r]
+    let gap = if below > s.primal_tol { below } else if above > s.primal_tol { above } else { 0.0 }
     s.infeas[r] = gap * gap
     if gap > 0.0 && !s.suspected[r] {
         s.suspected[r] = true
@@ -145,8 +277,85 @@ priv fn dual_refresh(mut s: Simplex) {
     }
 }
 
+/// The step that takes `change` times `aq` off the basic values and turns the edge weights: `w` is
+/// the new weight of the slot that leaves and `half` is two over its entry in `aq`. For an `aq` with
+/// many entries, so for every slot at once.
+priv fn step_basics(mut s: Simplex, change: f64, w: f64, half: f64) {
+    let (vc, vw, vh) = (std.simd.f64x4.splat(-change), std.simd.f64x4.splat(w), std.simd.f64x4.splat(-half))
+    let (least, tol, zero) = (std.simd.f64x4.splat(1e-4), std.simd.f64x4.splat(s.primal_tol), std.simd.f64x4.splat(0.0))
+    let r: u64 = 0
+    while r + 4 <= s.m {
+        let k = std.simd.f64x4.load_slice(s.aq.val, r)
+        let x = std.simd.f64x4.fma(vc, k, std.simd.f64x4.load_slice(s.x_basic, r))
+        std.simd.f64x4.store_slice(x, mut s.x_basic, r)
+        let below = std.simd.f64x4.sub(std.simd.f64x4.load_slice(s.lower_basic, r), x)
+        let gap = std.simd.f64x4.max(below, std.simd.f64x4.sub(x, std.simd.f64x4.load_slice(s.upper_basic, r)))
+        gap = std.simd.f64x4.select(gap > tol, gap, zero)
+        std.simd.f64x4.store_slice(std.simd.f64x4.mul(gap, gap), mut s.infeas, r)
+        // weight + k (k w - tau half)
+        let e = std.simd.f64x4.fma(k, vw, std.simd.f64x4.mul(vh, std.simd.f64x4.load_slice(s.tau.val, r)))
+        e = std.simd.f64x4.fma(k, e, std.simd.f64x4.load_slice(s.weight, r))
+        std.simd.f64x4.store_slice(std.simd.f64x4.max(e, least), mut s.weight, r)
+        r += 4
+    }
+    while r < s.m {
+        step_basic(mut s, r, change, w, half)
+        r += 1
+    }
+    s.scan_all = true
+}
+
+/// The part of `step_basics` that concerns slot `r`.
+@inline priv fn step_basic(mut s: Simplex, r: u64, change: f64, w: f64, half: f64) {
+    let k = s.aq.val[r]
+    s.x_basic[r] -= change * k
+    let e = s.weight[r] + k * (k * w - s.tau.val[r] * half)
+    s.weight[r] = if e > 1e-4 { e } else { 1e-4 }
+    note_infeasibility(mut s, r)
+}
+
+/// `choose_row` without the list. Makes a new one when it is likely to serve.
+priv fn choose_any_row(mut s: Simplex) -> u64 {
+    if s.dens_aq < 0.1 {
+        for r in s.suspects { s.suspected[r.to_u64()] = false }
+        s.suspects.clear()
+        for r in 0..s.m {
+            if s.infeas[r] > 0.0 {
+                s.suspected[r] = true
+                s.suspects.push(r.to_u32())
+            }
+        }
+        s.scan_all = false
+        return choose_row(mut s)
+    }
+    let best = s.m
+    let top: f64 = 0.0
+    let r: u64 = 0
+    while r + 4 <= s.m {
+        let v = std.simd.f64x4.load_slice(s.infeas, r)
+        if std.simd.boolx4.any(v > std.simd.f64x4.mul(std.simd.f64x4.splat(top), std.simd.f64x4.load_slice(s.weight, r))) {
+            for q in r..r + 4 {
+                if s.infeas[q] > top * s.weight[q] {
+                    top = s.infeas[q] / s.weight[q]
+                    best = q
+                }
+            }
+        }
+        r += 4
+    }
+    while r < s.m {
+        if s.infeas[r] > top * s.weight[r] {
+            top = s.infeas[r] / s.weight[r]
+            best = r
+        }
+        r += 1
+    }
+    best
+}
+
 /// The slot with the largest weighted infeasibility, or `m`. Takes feasible slots off the list.
 priv fn choose_row(mut s: Simplex) -> u64 {
+    if s.scan_all { return choose_any_row(mut s) }
     let best = s.m
     let top: f64 = 0.0
     let kept: u64 = 0
@@ -171,29 +380,50 @@ priv fn choose_row(mut s: Simplex) -> u64 {
 }
 
 priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
+    let status = dual_steps(mut s, phase)
+    store_basics(mut s)
+    status
+}
+
+priv fn dual_steps(mut s: Simplex, phase: Phase) -> Status {
+    s.split_rows()
     dual_refresh(mut s)
+    // When to look at the cutoff again.
+    let check: u64 = 0
     let fresh = s.factor.updates == 0
+    // Whether values and reduced costs are recomputed ones.
+    let sure = fresh
     let trouble: u64 = 0
     let stalled: u64 = 0
     let thin_pivots: u64 = 0
     // Far more steps than any sane solve takes: it is going in circles.
     let most = s.iterations + 20_000 + 50 * (s.m + s.n)
     while true {
-        if s.iterations >= s.iteration_limit { return .IterationLimit }
+        if s.iterations >= s.iteration_limit {
+            // `safe_bound` needs all reduced costs, and the steps leave out those of fixed variables.
+            if !sure { let _ = s.compute_dual() }
+            return .IterationLimit
+        }
         if s.iterations >= most { return .Trouble }
         if s.iterations % 32 == 0 && s.out_of_time() { return .TimeLimit }
         if s.factor.is_stale() {
             dual_rebuild(mut s)
             fresh = true
+            sure = true
         }
-        if s.dual_objective >= s.cutoff && phase == .Two {
+        if s.dual_objective >= s.cutoff && phase == .Two && s.iterations >= check {
+            // The steps leave out the reduced costs of fixed variables.
+            if !sure { let _ = s.compute_dual() }
             if s.safe_bound() >= s.cutoff { return .Cutoff }
+            check = s.iterations + 10
         }
 
         // Leaving row, with its weight checked against the true one.
         let r = choose_row(mut s)
         if r == s.m {
-            if fresh { return .Optimal }
+            if sure { return .Optimal }
+            sure = true
+            if dual_recheck(mut s) { continue }
             dual_rebuild(mut s)
             fresh = true
             continue
@@ -202,18 +432,18 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
         s.rho.add(r.to_u32(), 1.0)
         s.factor.btran(mut s.rho, s.dens_rho, true)
         s.dens_rho = 0.9 * s.dens_rho + 0.1 * s.rho.density()
-        let norm: f64 = 0.0
-        for i in s.rho.idx { norm += s.rho.val[i.to_u64()] * s.rho.val[i.to_u64()] }
+        let norm = s.rho.square()
         let believed = s.weight[r]
         s.weight[r] = norm
         if believed < 0.25 * norm { continue }
 
         let p = s.head[r].to_u64()
-        let below = s.x[p] < s.lower[p]
+        let below = s.x_basic[r] < s.lower[p]
         let sign: f64 = if below { -1.0 } else { 1.0 }
-        let gap = if below { s.lower[p] - s.x[p] } else { s.x[p] - s.upper[p] }
+        let gap = if below { s.lower[p] - s.x_basic[r] } else { s.x_basic[r] - s.upper[p] }
         s.price()
         let q = dual_ratio(mut s, sign, gap)
+        if q == NONE { s.list_row() }
         let thin = q == NONE && fresh && thin_pivots < 20
         if thin {
             // No decent pivot, so take a poor one before giving up on the row.
@@ -221,6 +451,7 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
             q = thin_pivot(mut s, sign, gap)
         }
         if q == NONE {
+            store_basics(mut s)
             if (fresh && !s.wary && gap > 1e-14 * row_sizes(s)) || confirm_infeasible(mut s, p) { return .Infeasible }
             if fresh {
                 // Rounding explains the miss. Leave the row at that and look at the others.
@@ -229,18 +460,23 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
             }
             dual_rebuild(mut s)
             fresh = true
+            sure = true
             continue
         }
         let qu = q.to_u64()
 
         // Entering column; its pivot must agree with the row's.
         s.load_column(qu)
-        s.factor.ftran(mut s.aq, s.dens_aq, true)
+        // The edge weights need `B^-1 rho` later on.
+        s.tau.copy_from(s.rho)
+        let paired = s.factor.pays_to_pair(s.dens_aq, s.dens_tau)
+        if paired { s.factor.ftran_two(mut s.aq, mut s.tau) } else { s.factor.ftran(mut s.aq, s.dens_aq, true) }
         s.dens_aq = 0.9 * s.dens_aq + 0.1 * s.aq.density()
         let alpha = s.aq.val[r]
         let alpha_row = s.row.val[qu]
         if thin {
             if (alpha - alpha_row).abs() > 1e-3 * alpha.abs() {
+                store_basics(mut s)
                 if !s.wary || confirm_infeasible(mut s, p) { return .Infeasible }
                 s.infeas[r] = 0.0
                 continue
@@ -252,6 +488,7 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
                 undo_flips(mut s)
                 dual_rebuild(mut s)
                 fresh = true
+                sure = true
                 continue
             }
             if alpha.abs() < s.pivot_tol {
@@ -264,48 +501,43 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
 
         // Flip the variables the step passes over.
         apply_flips(mut s)
-        let gap_now = if below { s.x[p] - s.lower[p] } else { s.x[p] - s.upper[p] }
+        let gap_now = if below { s.x_basic[r] - s.lower[p] } else { s.x_basic[r] - s.upper[p] }
 
         // Reduced costs.
         let theta_d = s.d[qu] / alpha_row
         s.dual_objective += theta_d * gap_now
         if theta_d != 0.0 {
-            for j in s.row.idx {
-                let ju = j.to_u64()
-                if s.state[ju] != BASIC { s.d[ju] -= theta_d * s.row.val[ju] }
-            }
+            if s.row.packed {
+                for j in s.row.idx {
+                    let ju = j.to_u64()
+                    s.d[ju] -= theta_d * s.row.val[ju]
+                }
+            } else { axpy(-theta_d, s.row.val, mut s.d) }
         }
         s.d[qu] = 0.0
         s.d[p] = -theta_d
         mend_group(mut s)
 
-        // Values.
+        // Values and edge weights.
         let theta_p = gap_now / alpha
-        for i in s.aq.idx {
-            let iu = i.to_u64()
-            s.x[s.head[iu].to_u64()] -= theta_p * s.aq.val[iu]
-        }
-        s.x[qu] += theta_p
-        s.x[p] = if below { s.lower[p] } else { s.upper[p] }
-
-        // Edge weights.
-        s.tau.clear()
-        for i in s.rho.idx { s.tau.add(i, s.rho.val[i.to_u64()]) }
-        s.factor.ftran(mut s.tau, s.dens_tau, false)
+        if !paired { s.factor.ftran(mut s.tau, s.dens_tau, false) }
         s.dens_tau = 0.9 * s.dens_tau + 0.1 * s.tau.density()
         let w = norm / (alpha * alpha)
-        for i in s.aq.idx {
-            let iu = i.to_u64()
-            let k = s.aq.val[iu]
-            s.weight[iu] = std.f64.max(s.weight[iu] + k * (k * w - 2.0 * s.tau.val[iu] / alpha), 1e-4)
-        }
-        s.weight[r] = std.f64.max(w, 1e-4)
+        let half = 2.0 / alpha
+        s.lower_basic[r] = s.lower[qu]
+        s.upper_basic[r] = s.upper[qu]
+        if s.stale_gaps || !s.aq.packed || s.aq.density() > 0.1 { step_basics(mut s, theta_p, w, half) } else { for i in s.aq.idx { step_basic(mut s, i.to_u64(), theta_p, w, half) } }
+        s.stale_gaps = false
+        s.x_basic[r] = s.x[qu] + theta_p
+        note_infeasibility(mut s, r)
+        s.x[p] = if below { s.lower[p] } else { s.upper[p] }
+        s.weight[r] = if w > 1e-4 { w } else { 1e-4 }
 
         s.exchange(r, qu, if below { AT_LOWER } else { AT_UPPER })
         let error = s.factor.update(r.to_u32(), alpha)
-        for i in s.aq.idx { note_infeasibility(mut s, i.to_u64()) }
         s.iterations += 1
         fresh = false
+        sure = false
         // Many steps without progress: perturb the costs, if that has not been done yet.
         stalled = if theta_d == 0.0 { stalled + 1 } else { 0 }
         let stuck = stalled > 100 && !s.perturbed && phase == .Two
@@ -313,6 +545,7 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
         if error > 1e-6 || stuck {
             dual_rebuild(mut s)
             fresh = true
+            sure = true
         }
     }
     .Trouble
@@ -337,13 +570,12 @@ priv fn confirm_infeasible(mut s: Simplex, p: u64) -> bool {
     s.rho.add(r.to_u32(), 1.0)
     s.factor.btran(mut s.rho, s.dens_rho, false)
     s.price()
+    s.list_row()
     gap -= if s.wary { 1e-12 } else { 1e-14 } * row_sizes(s)
     if gap <= s.primal_tol { return false }
     let noise = pivot_noise(s)
     for j in s.row.idx {
         let ju = j.to_u64()
-        let st = s.state[ju]
-        if st == BASIC || st == FIXED { continue }
         // Raising variable j lowers p by a.
         let a = if below { -s.row.val[ju] } else { s.row.val[ju] }
         let range = if a > 0.0 { s.upper[ju] - s.x[ju] } else { s.x[ju] - s.lower[ju] }
@@ -370,7 +602,6 @@ priv fn thin_pivot(mut s: Simplex, sign: f64, gap: f64) -> u32 {
     for j in s.row.idx {
         let ju = j.to_u64()
         let st = s.state[ju]
-        if st == BASIC || st == FIXED { continue }
         let a = sign * s.row.val[ju]
         if a.abs() <= top || (st == AT_LOWER && a < 0.0) || (st == AT_UPPER && a > 0.0) { continue }
         if a.abs() * (s.upper[ju] - s.lower[ju]) < gap { continue }
@@ -399,33 +630,37 @@ priv fn row_sizes(s: Simplex) -> f64 {
 priv fn dual_ratio(mut s: Simplex, sign: f64, gap: f64) -> u32 {
     let updates = s.factor.updates
     let tiny = s.pivot_tol * if updates < 10 { 1.0 } else if updates < 20 { 30.0 } else { 100.0 }
-    s.cand.clear()
-    s.cand_a.clear()
-    s.cand_d.clear()
-    for j in s.row.idx {
-        let ju = j.to_u64()
-        let st = s.state[ju]
-        if st == BASIC || st == FIXED { continue }
-        let a = sign * s.row.val[ju]
-        let d = s.d[ju]
-        if st == AT_LOWER {
-            if a <= tiny { continue }
-        } else if st == AT_UPPER {
-            if a >= -tiny { continue }
-            a = -a
-            d = -d
-        } else {
-            if a.abs() <= tiny { continue }
-            a = a.abs()
-            d = 0.0
+    s.cand_count = 0
+    if s.row.packed { for j in s.row.idx { note_candidate(mut s, j.to_u64(), sign, tiny) } } else {
+        // No branches, as there is no telling which entries are candidates.
+        let nn = s.n + s.m
+        let found: u64 = 0
+        let count: u64 = 0
+        for j in 0..nn {
+            let v = s.row.val[j]
+            let a = sign * v * s.side[j]
+            s.cand[found] = j.to_u32()
+            s.cand_a[found] = a
+            found += if a > tiny { 1 } else { 0 }
+            count += if v != 0.0 { 1 } else { 0 }
         }
-        s.cand.push(j)
-        s.cand_a.push(a)
-        s.cand_d.push(d)
+        s.cand_count = found
+        for k in 0..found {
+            let j = s.cand[k].to_u64()
+            s.cand_d[k] = s.d[j] * s.side[j]
+        }
+        s.row.count = count
+        s.dens_row = 0.9 * s.dens_row + 0.1 * s.row.density()
+    }
+    for k in 0..s.free.len() {
+        let j = s.free[k].to_u64()
+        let a = s.row.val[j].abs()
+        if s.state[j] != FREE || a <= tiny { continue }
+        add_candidate(mut s, j, a, 0.0)
     }
     s.groups.clear()
     s.group_max.clear()
-    let count = s.cand.len()
+    let count = s.cand_count
     if count == 0 { return NONE }
 
     // First narrow the list to breakpoints the step can reach at all.
@@ -433,8 +668,7 @@ priv fn dual_ratio(mut s: Simplex, sign: f64, gap: f64) -> u32 {
     let kept: u64 = 0
     let reach: f64 = 0.0
     while kept < count {
-        let next: f64 = INF
-        for k in kept..count { next = std.f64.min(next, (s.cand_d[k] + s.dual_tol) / s.cand_a[k]) }
+        let next = least_ratio(s, kept, count)
         reach = std.f64.max(10.0 * next, 10.0 * reach) + 1e-7
         for k in kept..count {
             if s.cand_d[k] <= reach * s.cand_a[k] {
@@ -450,8 +684,7 @@ priv fn dual_ratio(mut s: Simplex, sign: f64, gap: f64) -> u32 {
     slope = gap
     let from: u64 = 0
     while from < kept {
-        let bound: f64 = INF
-        for k in from..kept { bound = std.f64.min(bound, (s.cand_d[k] + s.dual_tol) / s.cand_a[k]) }
+        let bound = least_ratio(s, from, kept)
         let end = from
         let top: f64 = 0.0
         for k in from..kept {
@@ -496,6 +729,38 @@ priv fn dual_ratio(mut s: Simplex, sign: f64, gap: f64) -> u32 {
     q
 }
 
+/// The shortest step that takes one of the candidates `from..to` past its tolerance.
+priv fn least_ratio(s: Simplex, from: u64, to: u64) -> f64 {
+    let best = std.simd.f64x4.splat(INF)
+    let tol = std.simd.f64x4.splat(s.dual_tol)
+    let k = from
+    while k + 4 <= to {
+        best = std.simd.f64x4.min(best, std.simd.f64x4.div(std.simd.f64x4.add(std.simd.f64x4.load_slice(s.cand_d, k), tol), std.simd.f64x4.load_slice(s.cand_a, k)))
+        k += 4
+    }
+    let least = std.simd.f64x4.reduce_min(best)
+    while k < to {
+        least = std.f64.min(least, (s.cand_d[k] + s.dual_tol) / s.cand_a[k])
+        k += 1
+    }
+    least
+}
+
+/// Lists variable `j` when the ratio test has to look at it.
+@inline priv fn note_candidate(mut s: Simplex, j: u64, sign: f64, tiny: f64) {
+    let a = sign * s.row.val[j] * s.side[j]
+    if a > tiny {
+        add_candidate(mut s, j, a, s.d[j] * s.side[j])
+    }
+}
+
+@inline priv fn add_candidate(mut s: Simplex, j: u64, a: f64, d: f64) {
+    s.cand[s.cand_count] = j.to_u32()
+    s.cand_a[s.cand_count] = a
+    s.cand_d[s.cand_count] = d
+    s.cand_count += 1
+}
+
 @inline priv fn cand_range(s: Simplex, k: u64) -> f64 {
     let j = s.cand[k].to_u64()
     s.upper[j] - s.lower[j]
@@ -531,6 +796,7 @@ priv fn apply_flips(mut s: Simplex) {
         let to = if s.state[j] == AT_LOWER { s.upper[j] } else { s.lower[j] }
         let step = to - s.x[j]
         s.state[j] = if s.state[j] == AT_LOWER { AT_UPPER } else { AT_LOWER }
+        s.side[j] = -s.side[j]
         s.x[j] = to
         s.dual_objective += s.d[j] * step
         if j >= s.n { s.flip.add((j - s.n).to_u32(), step) } else {
@@ -538,9 +804,15 @@ priv fn apply_flips(mut s: Simplex) {
         }
     }
     s.factor.ftran(mut s.flip, s.dens_aq, false)
+    if s.flip.density() > 0.1 {
+        // The step itself will look at every gap.
+        axpy(-1.0, s.flip.val, mut s.x_basic)
+        s.stale_gaps = true
+        return
+    }
     for i in s.flip.idx {
         let iu = i.to_u64()
-        s.x[s.head[iu].to_u64()] -= s.flip.val[iu]
+        s.x_basic[iu] -= s.flip.val[iu]
         note_infeasibility(mut s, iu)
     }
 }
@@ -550,10 +822,6 @@ priv fn mend_group(mut s: Simplex) {
     for k in s.groups[0]..s.groups[1] {
         let j = s.cand[k].to_u64()
         let d = s.d[j]
-        if (s.state[j] == AT_LOWER && d < 0.0) || (s.state[j] == AT_UPPER && d > 0.0) {
-            s.cost[j] -= d
-            s.d[j] = 0.0
-            s.shifted = true
-        }
+        if (s.state[j] == AT_LOWER && d < 0.0) || (s.state[j] == AT_UPPER && d > 0.0) { shift_cost(mut s, j) }
     }
 }

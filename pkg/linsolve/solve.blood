@@ -214,8 +214,9 @@ priv fn polish(mut s: lp.Simplex, p: lp.Problem) -> lp.Status {
         let miss = s.primal_infeasibility()
         s.primal_tol = tol
         s.dual_tol = tol
-        // A miss that shows is worth as many steps as the solve took; checking is worth a few.
-        s.iteration_limit = s.iterations + 100 + if error > 1e-7 { s.iterations } else { s.iterations / 20 }
+        // A miss that counts is worth as many steps as the solve took, one that only shows some, and
+        // checking a few.
+        s.iteration_limit = s.iterations + 100 + if error > CREDIBLE { s.iterations } else if error > 1e-7 { s.iterations / 8 } else { s.iterations / 20 }
         let status = s.solve()
         if status != .Optimal && status != .Infeasible {
             // The prices may be as good as they get; the values matter more.

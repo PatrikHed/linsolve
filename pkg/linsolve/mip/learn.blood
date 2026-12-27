@@ -148,6 +148,17 @@ priv fn remember(mut s: Solver, move cut: Cut) {
 /// Propagates the rows and the lessons until neither has more to say. Returns `false` when they
 /// conflict.
 pub fn Solver.settle(mut s: Solver) -> bool {
+    if s.swaps.len() == 0 || s.path.len() == 0 { return settle_rows(mut s) }
+    while true {
+        if !settle_rows(mut s) { return false }
+        let mark = s.dom.trail.len()
+        if !break_symmetry(mut s) { return false }
+        if s.dom.trail.len() == mark { return true }
+    }
+    true
+}
+
+priv fn settle_rows(mut s: Solver) -> bool {
     if !s.dom.propagate(s.p, s.rows) { return false }
     if s.lessons.len() == 0 { return true }
     let mark = s.dom.trail.len()

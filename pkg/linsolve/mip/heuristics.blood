@@ -32,7 +32,7 @@ priv fn try_rounding(mut s: Solver) {
 priv fn wants_dive(s: Solver) -> bool {
     if s.node_count % 10 != 1 { return false }
     // Try harder while the best solution is missing or far from the bound.
-    let share: u64 = if s.best_x.len() == 0 { 2 } else if s.best - s.root_bound > 0.005 * s.best.abs() { 4 } else { 8 }
+    let share: u64 = if s.best_x.len() == 0 { 3 } else if s.best - s.root_bound > 0.005 * s.best.abs() { 8 } else { 20 }
     s.heuristic_iterations * share < s.total_iterations + 2000 / s.team
 }
 

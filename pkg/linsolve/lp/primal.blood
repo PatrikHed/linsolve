@@ -7,12 +7,14 @@ namespace linsolve.lp
 pub fn Simplex.primal_simplex(mut s: Simplex, careful: bool) -> Status {
     let nn = s.n + s.m
     for j in 0..nn { s.devex[j] = 1.0 }
+    s.split_rows()
     let fresh = false
     let stalled: u64 = 0
     let trouble: u64 = 0
     // The true bounds, once stalling has made us relax them.
     let lower: Vec<f64> = []
     let upper: Vec<f64> = []
+    let relaxed: u64 = 0
     let status = Status.Optimal
     while true {
         if s.iterations >= s.iteration_limit {
@@ -70,6 +72,7 @@ pub fn Simplex.primal_simplex(mut s: Simplex, careful: bool) -> Status {
         s.factor.btran(mut s.rho, s.dens_rho, true)
         s.dens_rho = 0.9 * s.dens_rho + 0.1 * s.rho.density()
         s.price()
+        s.list_row()
         let alpha_row = s.row.val[qu]
         if (alpha - alpha_row).abs() > 1e-7 * (1.0 + alpha.abs()) && !fresh && s.factor.updates > 0 {
             trouble += 1
@@ -92,7 +95,6 @@ pub fn Simplex.primal_simplex(mut s: Simplex, careful: bool) -> Status {
         let wq = s.devex[qu]
         for j in s.row.idx {
             let ju = j.to_u64()
-            if s.state[ju] == BASIC { continue }
             let v = s.row.val[ju]
             s.d[ju] -= theta_d * v
             let k = v / alpha
@@ -111,19 +113,22 @@ pub fn Simplex.primal_simplex(mut s: Simplex, careful: bool) -> Status {
             fresh = true
         }
 
-        // Many steps of length zero: widen the bounds a little to break the ties.
+        // Many steps of length zero: widen the bounds of the basic variables a little to break the
+        // ties. The others stay put, as moving them could throw basic ones far off.
         stalled = if step < 1e-9 { stalled + 1 } else { 0 }
-        if stalled > 50 && lower.len() == 0 && !careful {
-            lower = s.lower.clone()
-            upper = s.upper.clone()
-            for j in 0..nn {
-                if s.state[j] != BASIC && s.state[j] != AT_LOWER && s.state[j] != AT_UPPER { continue }
+        if stalled > 50 && relaxed < 10 && !careful {
+            if relaxed == 0 {
+                lower = s.lower.clone()
+                upper = s.upper.clone()
+            }
+            relaxed += 1
+            stalled = 0
+            for v in s.head {
+                let j = v.to_u64()
                 let by = 5e-7 * (1.0 + s.noise[j])
                 if s.lower[j] > -INF { s.lower[j] -= by * (1.0 + s.lower[j].abs()) }
                 if s.upper[j] < INF { s.upper[j] += by * (1.0 + s.upper[j].abs()) }
-                if s.state[j] != BASIC { s.rest(j) }
             }
-            primal_rebuild(mut s)
         }
     }
     if lower.len() > 0 {

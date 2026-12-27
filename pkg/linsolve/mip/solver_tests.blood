@@ -253,3 +253,92 @@ test "a basis of the simplified problem becomes an optimal one of the original" 
         assert s.primal_infeasibility() <= 1e-6 && s.dual_infeasibility() <= 1e-6
     }
 }
+
+/// Shares jobs out over machines that are all alike, so that the busiest has as little as possible
+/// to do.
+priv fn alike_machines(jobs: [f64], machines: u64) -> linsolve.lp.Problem {
+    let p = linsolve.lp.Problem.new()
+    for j in 0..jobs.len() {
+        for k in 0..machines {
+            p.cols.push(j.to_u32(), 1.0)
+            p.cols.push((jobs.len() + k).to_u32(), jobs[j])
+            p.cols.finish_vector()
+            p.cost.push(0.0)
+            p.lower.push(0.0)
+            p.upper.push(1.0)
+            p.integer.push(true)
+        }
+    }
+    for k in 0..machines { p.cols.push((jobs.len() + k).to_u32(), -1.0) }
+    p.cols.finish_vector()
+    p.cost.push(1.0)
+    p.lower.push(0.0)
+    p.upper.push(100.0)
+    p.integer.push(true)
+    for _ in 0..jobs.len() {
+        p.row_lower.push(1.0)
+        p.row_upper.push(1.0)
+    }
+    for _ in 0..machines {
+        p.row_lower.push(-INF)
+        p.row_upper.push(0.0)
+    }
+    p
+}
+
+/// The least time the busiest machine can have, by trying every way to hand out the jobs.
+priv fn least_makespan(jobs: [f64], machines: u64) -> f64 {
+    let best = INF
+    let ways: u64 = 1
+    for _ in 0..jobs.len() { ways *= machines }
+    for way in 0..ways {
+        let load: Vec<f64> = Vec.filled(machines, 0.0)
+        let rest = way
+        for job in jobs {
+            load[rest % machines] += job
+            rest /= machines
+        }
+        let top: f64 = 0.0
+        for l in load { top = std.f64.max(top, l) }
+        best = std.f64.min(best, top)
+    }
+    best
+}
+
+test "machines that are alike are searched once, and nothing is missed" (seed: u64) {
+    // What a probe showed for one order of the columns was once taken to hold for another.
+    let known: Vec<f64> = [3.0, 4.0, 3.0, 4.0, 4.0, 5.0]
+    let r = solve(alike_machines(known, 4), [], .{ rel_gap: 0.0 })
+    assert r.status == .Optimal && (r.objective - 7.0).abs() <= 1e-6
+    let noise = Noise { s: seed * 7919 + 1 }
+    for round in 0..40u64 {
+        let machines = 2 + round % 3
+        let jobs: Vec<f64> = [noise.whole(2, 9) for _ in 0..4 + round % 3]
+        let want = least_makespan(jobs, machines)
+        let got = solve(alike_machines(jobs, machines), [], .{ rel_gap: 0.0 })
+        assert got.status == .Optimal && (got.objective - want).abs() <= 1e-6
+    }
+}
+
+test "the bound of an LP that was cut short is a bound" (seed: u64) {
+    let r = Noise { s: seed * 31 + 5 }
+    let cut_short: u64 = 0
+    for _ in 0..200u64 {
+        let p = random_problem(mut r, 14, 0, 9)
+        let lp = linsolve.lp.Simplex.new(p)
+        if lp.solve() != .Optimal { continue }
+        // Fixed columns are the ones the steps of the simplex keep no reduced costs for.
+        for j in 0..14u64 {
+            if r.next() % 2 == 0 { continue }
+            let at = p.lower[j] + r.whole(0, (p.upper[j] - p.lower[j]).to_i64())
+            lp.set_bounds(j, at, at)
+        }
+        lp.iteration_limit = lp.iterations + 1 + r.next() % 3
+        if lp.solve() != .IterationLimit { continue }
+        let bound = lp.safe_bound()
+        lp.iteration_limit = std.u64.MAX
+        cut_short += 1
+        if lp.solve() == .Optimal { assert bound <= lp.objective() + 1e-6 }
+    }
+    assert cut_short > 0
+}

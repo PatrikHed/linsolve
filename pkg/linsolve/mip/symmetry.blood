@@ -1,0 +1,402 @@
+/// Symmetry: finding ways to swap columns that leave the model as it is, and searching only one of
+/// the parts of the tree that such a swap makes mirror images of each other.
+///
+/// The search for swaps refines a partition of columns and rows until each cell holds what the model
+/// cannot tell apart, singles out one member after another until every cell is single, and then
+/// looks for other members that lead to the same picture (McKay, 1981; Darga et al., 2004).
+namespace linsolve.mip
+
+/// Columns come first, then rows. A cell is a stretch of `order` and goes by the place it starts.
+priv struct Partition {
+    pub order: Vec<u32>
+    pub place: Vec<u32>
+    pub cell: Vec<u32>
+    /// The length of each cell, at the place it starts.
+    pub size: Vec<u32>
+}
+
+/// The model as a graph, and scratch space for refining.
+priv struct Graph {
+    pub n: u64
+    pub start: Vec<u64>
+    pub other: Vec<u32>
+    /// A scrambled form of the coefficient.
+    pub tag: Vec<u64>
+    pub key: Vec<u64>
+    pub touched: Vec<u32>
+    pub queue: Vec<u32>
+    pub queued: Vec<bool>
+    pub work: u64
+}
+
+/// One member singled out on the way to a partition of single cells.
+priv struct Single {
+    pub before: Partition
+    pub cell: u32
+    pub member: u32
+    /// What the refinement after it looked like.
+    pub trace: u64
+}
+
+@inline priv fn scramble(v: u64) -> u64 {
+    let x = v.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    x ^ (x >> 31)
+}
+
+/// The most swaps to keep.
+priv const MOST_SWAPS: u64 = 200
+
+/// Finds permutations of the columns that map the model to itself, each as the image of every column,
+/// with their inverses. Leaves out those that move no integer column.
+pub fn find_symmetry(p: linsolve.lp.Problem, rows: linsolve.lp.Sparse, deadline: u64) -> Vec<Vec<u32>> {
+    let n = p.col_count()
+    let m = p.row_count()
+    let g = graph_of(p, rows)
+    let now = first_partition(p)
+    for c in 0..n + m { if now.size[c] > 0 { enqueue(mut g, c.to_u32()) } }
+    let _ = refine(mut g, mut now)
+    let most_work = 20_000_000 + 20 * p.cols.nonzeros()
+    let most_levels = std.num.min(20_000_000 / (n + m + 1), 1000)
+    let levels: Vec<Single> = []
+    while levels.len() < most_levels && g.work < most_work {
+        let c = open_cell(p, now)
+        if c == linsolve.lp.NONE { break }
+        let before = Partition { order: now.order.clone(), place: now.place.clone(), cell: now.cell.clone(), size: now.size.clone() }
+        let member = now.order[c.to_u64()]
+        let trace = single_out(mut g, mut now, member)
+        g.work += n + m
+        levels.push(Single { before: move before, cell: c, member, trace })
+    }
+
+    let found: Vec<Vec<u32>> = []
+    let leader: Vec<u32> = [v.to_u32() for v in 0..n + m]
+    let image: Vec<u32> = [v.to_u32() for v in 0..n + m]
+    let mark: Vec<f64> = Vec.filled(n + m, 0.0)
+    let l = levels.len()
+    while l > 0 && found.len() < MOST_SWAPS {
+        l -= 1
+        let c = levels[l].cell.to_u64()
+        let size = levels[l].before.size[c].to_u64()
+        for k in 0..size {
+            if g.work > most_work || std.perf.now_ns() >= deadline { return found }
+            let v = levels[l].before.order[c + k]
+            if v == levels[l].member || head_of(mut leader, v) == head_of(mut leader, levels[l].member) { continue }
+            g.work += n + m
+            if !match_up(mut g, levels, l, v, now, mut image) { continue }
+            if !is_symmetry(p, image, mut mark) { continue }
+            for q in 0..n + m {
+                let a = head_of(mut leader, q.to_u32())
+                let b = head_of(mut leader, image[q])
+                if a != b { leader[b.to_u64()] = a }
+            }
+            let moves = for j in 0..n { if p.integer[j] && image[j].to_u64() != j { break true } } else { false }
+            if moves {
+                let back: Vec<u32> = Vec.filled(n, 0)
+                for j in 0..n { back[image[j].to_u64()] = j.to_u32() }
+                let there: Vec<u32> = [image[j] for j in 0..n]
+                let twice = there == back
+                found.push(move there)
+                if !twice { found.push(move back) }
+            }
+            if found.len() >= MOST_SWAPS { break }
+        }
+    }
+    found
+}
+
+priv fn head_of(mut leader: Vec<u32>, v: u32) -> u32 {
+    let at = v
+    while leader[at.to_u64()] != at {
+        leader[at.to_u64()] = leader[leader[at.to_u64()].to_u64()]
+        at = leader[at.to_u64()]
+    }
+    at
+}
+
+priv fn graph_of(p: linsolve.lp.Problem, rows: linsolve.lp.Sparse) -> Graph {
+    let n = p.col_count()
+    let m = p.row_count()
+    let start: Vec<u64> = [0]
+    let other: Vec<u32> = Vec.with_capacity(2 * rows.nonzeros())
+    let tag: Vec<u64> = Vec.with_capacity(2 * rows.nonzeros())
+    for j in 0..n {
+        for k in p.cols.start[j]..p.cols.start[j + 1] {
+            other.push((n + p.cols.index[k].to_u64()).to_u32())
+            tag.push(scramble(p.cols.value[k].to_bits()))
+        }
+        start.push(other.len())
+    }
+    for i in 0..m {
+        for k in rows.start[i]..rows.start[i + 1] {
+            other.push(rows.index[k])
+            tag.push(scramble(rows.value[k].to_bits()))
+        }
+        start.push(other.len())
+    }
+    Graph { n, start: move start, other: move other, tag: move tag, key: Vec.filled(n + m, 0), touched: [], queue: [], queued: Vec.filled(n + m, false), work: 0 }
+}
+
+/// Columns and rows by what they say on their own.
+priv fn first_partition(p: linsolve.lp.Problem) -> Partition {
+    let n = p.col_count()
+    let m = p.row_count()
+    let list: Vec<(bool, u64, u32)> = []
+    for j in 0..n {
+        let k = scramble((p.cost[j] + 0.0).to_bits()) ^ scramble(scramble((p.lower[j] + 0.0).to_bits())) ^ scramble(scramble(scramble((p.upper[j] + 0.0).to_bits()))) ^ (if p.integer[j] { 1 } else { 0 })
+        list.push((false, k, j.to_u32()))
+    }
+    for i in 0..m { list.push((true, scramble((p.row_lower[i] + 0.0).to_bits()) ^ scramble(scramble((p.row_upper[i] + 0.0).to_bits())), (n + i).to_u32())) }
+    list.sort_by { (a: (bool, u64, u32), b: (bool, u64, u32)) -> Ordering => if a.0 != b.0 { if b.0 { .Less } else { .Greater } } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    let q = Partition { order: [e.2 for e in list], place: Vec.filled(n + m, 0), cell: Vec.filled(n + m, 0), size: Vec.filled(n + m, 0) }
+    let from: u64 = 0
+    for k in 0..n + m {
+        if k > 0 && (list[k].0 != list[k - 1].0 || list[k].1 != list[k - 1].1) { from = k }
+        q.place[q.order[k].to_u64()] = k.to_u32()
+        q.cell[q.order[k].to_u64()] = from.to_u32()
+        q.size[from] += 1
+    }
+    q
+}
+
+priv fn enqueue(mut g: Graph, cell: u32) {
+    if g.queued[cell.to_u64()] { return }
+    g.queued[cell.to_u64()] = true
+    g.queue.push(cell)
+}
+
+/// Splits cells until all members of each have the same ties to every cell. Returns a number that
+/// says what happened, the same for partitions that are images of each other.
+priv fn refine(mut g: Graph, mut q: Partition) -> u64 {
+    let trace: u64 = 0
+    let at: u64 = 0
+    let members: Vec<u32> = []
+    while at < g.queue.len() {
+        let c = g.queue[at].to_u64()
+        at += 1
+        g.queued[c] = false
+        members.clear()
+        for k in c..c + q.size[c].to_u64() { members.push(q.order[k]) }
+        g.touched.clear()
+        for w in members {
+            for k in g.start[w.to_u64()]..g.start[w.to_u64() + 1] {
+                let v = g.other[k].to_u64()
+                if g.key[v] == 0 { g.touched.push(g.other[k]) }
+                g.key[v] = g.key[v].wrapping_add(g.tag[k] | 1)
+            }
+            g.work += g.start[w.to_u64() + 1] - g.start[w.to_u64()]
+        }
+        let list: Vec<(u32, u64, u32)> = [(q.cell[v.to_u64()], g.key[v.to_u64()], v) for v in g.touched]
+        for v in g.touched { g.key[v.to_u64()] = 0 }
+        list.sort_by { (a: (u32, u64, u32), b: (u32, u64, u32)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+        let from: u64 = 0
+        while from < list.len() {
+            let to = from + 1
+            while to < list.len() && list[to].0 == list[from].0 { to += 1 }
+            trace = split(mut g, mut q, list[from..to], trace)
+            from = to
+        }
+        trace = scramble(trace ^ c)
+    }
+    g.queue.clear()
+    trace
+}
+
+/// Splits one cell by the keys of the members in `list`, which are sorted; the others stay in front.
+priv fn split(mut g: Graph, mut q: Partition, list: [(u32, u64, u32)], trace: u64) -> u64 {
+    let c = list[0].0.to_u64()
+    let size = q.size[c].to_u64()
+    let t = scramble(trace ^ list[0].1) ^ list.len()
+    if size == 1 || (list.len() == size && list[0].1 == list[size - 1].1) { return t }
+    // Swap the touched members to the back, in order.
+    let back = c + size
+    let k = list.len()
+    while k > 0 {
+        k -= 1
+        back -= 1
+        let v = list[k].2
+        let from = q.place[v.to_u64()]
+        let u = q.order[back]
+        q.order[back] = v
+        q.order[from.to_u64()] = u
+        q.place[u.to_u64()] = from
+        q.place[v.to_u64()] = back.to_u32()
+    }
+    // `back` is now where the touched ones start.
+    let was_queued = g.queued[c]
+    let largest = c
+    let most: u64 = 0
+    if back > c {
+        q.size[c] = (back - c).to_u32()
+        most = back - c
+    }
+    let starts: Vec<u32> = if back > c { [c.to_u32()] } else { [] }
+    let from: u64 = 0
+    while from < list.len() {
+        let to = from + 1
+        while to < list.len() && list[to].1 == list[from].1 { to += 1 }
+        let s = back + from
+        q.size[s] = (to - from).to_u32()
+        for k in from..to { q.cell[list[k].2.to_u64()] = s.to_u32() }
+        starts.push(s.to_u32())
+        if to - from > most {
+            most = to - from
+            largest = s
+        }
+        t = scramble(t ^ list[from].1 ^ (to - from))
+        from = to
+    }
+    for s in starts { if was_queued || s.to_u64() != largest { enqueue(mut g, s) } }
+    t
+}
+
+/// Puts `v` in a cell of its own and refines.
+priv fn single_out(mut g: Graph, mut q: Partition, v: u32) -> u64 {
+    let c = q.cell[v.to_u64()].to_u64()
+    let last = c + q.size[c].to_u64() - 1
+    let from = q.place[v.to_u64()]
+    let u = q.order[last]
+    q.order[last] = v
+    q.order[from.to_u64()] = u
+    q.place[u.to_u64()] = from
+    q.place[v.to_u64()] = last.to_u32()
+    q.size[c] -= 1
+    q.size[last] = 1
+    q.cell[v.to_u64()] = last.to_u32()
+    enqueue(mut g, last.to_u32())
+    refine(mut g, mut q)
+}
+
+/// The first cell with several members, integer columns first and rows last.
+priv fn open_cell(p: linsolve.lp.Problem, q: Partition) -> u32 {
+    let n = p.col_count()
+    let other: u32 = linsolve.lp.NONE
+    let c: u64 = 0
+    while c < q.order.len() {
+        if q.size[c] > 1 {
+            let v = q.order[c].to_u64()
+            if v < n && p.integer[v] { return c.to_u32() }
+            if other == linsolve.lp.NONE { other = c.to_u32() }
+        }
+        c += q.size[c].to_u64()
+    }
+    other
+}
+
+/// Singles out `v` where the first path singled out another at level `l`, and goes on like that path.
+/// Writes the permutation that takes the first path's picture to this one if there is one to see.
+priv fn match_up(mut g: Graph, levels: Vec<Single>, l: u64, v: u32, end: Partition, mut image: Vec<u32>) -> bool {
+    let b = levels[l].before
+    let q = Partition { order: b.order.clone(), place: b.place.clone(), cell: b.cell.clone(), size: b.size.clone() }
+    let next = v
+    for k in l..levels.len() {
+        if single_out(mut g, mut q, next) != levels[k].trace { return false }
+        let last = k + 1 == levels.len()
+        if pair_cells(if last { end } else { levels[k + 1].before }, q, mut image) { return true }
+        if last { return false }
+        // Keep to the same member where possible, so that as little as possible moves.
+        let c = levels[k + 1].cell
+        let same = levels[k + 1].member
+        next = if q.cell[same.to_u64()] == c { same } else { q.order[c.to_u64()] }
+    }
+    false
+}
+
+/// Pairs the members of single cells by their places. Members of larger cells stay where they are,
+/// which works only if both partitions have the same ones there.
+priv fn pair_cells(a: Partition, b: Partition, mut image: Vec<u32>) -> bool {
+    let c: u64 = 0
+    while c < a.order.len() {
+        let size = a.size[c].to_u64()
+        if b.size[c].to_u64() != size { return false }
+        if size == 1 { image[a.order[c].to_u64()] = b.order[c] } else {
+            for k in c..c + size {
+                let v = a.order[k]
+                if b.cell[v.to_u64()].to_u64() != c { return false }
+                image[v.to_u64()] = v
+            }
+        }
+        c += size
+    }
+    true
+}
+
+/// Whether `image` maps the model to itself, number by number.
+priv fn is_symmetry(p: linsolve.lp.Problem, image: Vec<u32>, mut mark: Vec<f64>) -> bool {
+    let n = p.col_count()
+    for i in 0..p.row_count() {
+        let to = image[n + i].to_u64()
+        if to < n || p.row_lower[i] != p.row_lower[to - n] || p.row_upper[i] != p.row_upper[to - n] { return false }
+    }
+    for j in 0..n {
+        let to = image[j].to_u64()
+        if to >= n || p.cost[j] != p.cost[to] || p.lower[j] != p.lower[to] || p.upper[j] != p.upper[to] || p.integer[j] != p.integer[to] { return false }
+        let (from, end) = (p.cols.start[to], p.cols.start[to + 1])
+        if end - from != p.cols.start[j + 1] - p.cols.start[j] { return false }
+        for k in from..end { mark[p.cols.index[k].to_u64()] = p.cols.value[k] }
+        let same = for k in p.cols.start[j]..p.cols.start[j + 1] {
+            if mark[image[n + p.cols.index[k].to_u64()].to_u64() - n] != p.cols.value[k] { break false }
+        } else { true }
+        for k in from..end { mark[p.cols.index[k].to_u64()] = 0.0 }
+        if !same { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Using it
+// ---------------------------------------------------------------------------
+
+/// Of the solutions that symmetry makes images of each other, asks for the one that is largest when
+/// the columns branched on are compared in the order of branching. Every node has its own order, and
+/// that is fine as a child's starts with its parent's (van Doornmalen and Hojny, 2023). Returns
+/// `false` when that leaves nothing.
+pub fn break_symmetry(mut s: Solver) -> bool {
+    for g in 0..s.swaps.len() {
+        for t in 0..s.path.len() {
+            let i = s.path[t]
+            let k = s.swaps[g][i.to_u64()]
+            if k == i { continue }
+            if !keep_order(mut s, i, k) { return false }
+            let (a, b) = (i.to_u64(), k.to_u64())
+            // Only a tie so far says something about the next column.
+            if s.dom.lower[a] != s.dom.upper[a] || s.dom.lower[b] != s.dom.upper[b] || s.dom.lower[a] != s.dom.lower[b] { break }
+        }
+    }
+    // Swaps that leave the earlier columns alone combine to more than each says by itself.
+    let left: Vec<u32> = [g.to_u32() for g in 0..s.swaps.len()]
+    for t in 0..s.path.len() {
+        if left.len() < 2 { break }
+        let i = s.path[t]
+        let orbit: Vec<u32> = [i]
+        let at: u64 = 0
+        while at < orbit.len() {
+            let v = orbit[at].to_u64()
+            at += 1
+            for g in left {
+                let k = s.swaps[g.to_u64()][v]
+                if !s.in_orbit[k.to_u64()] && k != i {
+                    s.in_orbit[k.to_u64()] = true
+                    orbit.push(k)
+                }
+            }
+        }
+        let fine = true
+        for k in orbit {
+            s.in_orbit[k.to_u64()] = false
+            if k != i && fine { fine = keep_order(mut s, i, k) }
+        }
+        if !fine { return false }
+        left.retain { g => s.swaps[g.to_u64()][i.to_u64()] == i }
+    }
+    true
+}
+
+/// Makes column `i` at least as large as column `k`.
+priv fn keep_order(mut s: Solver, i: u32, k: u32) -> bool {
+    let (a, b) = (i.to_u64(), k.to_u64())
+    if s.dom.lower[b] > s.dom.lower[a] { s.dom.tighten(s.p, i, false, s.dom.lower[b]) }
+    if s.dom.upper[a] < s.dom.upper[b] { s.dom.tighten(s.p, k, true, s.dom.upper[a]) }
+    !s.dom.failed
+}
