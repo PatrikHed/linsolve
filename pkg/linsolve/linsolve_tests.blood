@@ -204,3 +204,138 @@ test "root reduced costs do not fix too much when objectives are whole" {
     m.minimize(sum_over(weight.len(), { j => dot(cost[j], x[j]) }))
     assert near(m.solve().objective, 336.0)
 }
+
+test "coefficients that are rounding noise do not count" {
+    let m = Model.new("noise")
+    let x = m.var("x")
+    let y = m.var("y", lower: -INF)
+    // 0.1 + 0.2 - 0.3 is not quite zero, and with it y could make up for any shortfall of x.
+    m.constrain("need", x.plus(y.times(0.1)).plus(y.times(0.2)).minus(y.times(0.3)).ge(5.0))
+    let small = m.constrain("small", x.times(1e-10).le(8e-10))
+    m.minimize(x)
+    assert near(m.solve().objective, 5.0)
+    // A row of small coefficients is meant that way.
+    m.maximize(x)
+    let s = m.solve()
+    assert near(s.objective, 8.0)
+    assert near(s.dual(small) * 1e-10, 1.0)
+}
+
+test "big coefficients do not get by with integers that are nearly whole" {
+    // With open[0] at 0.000000007 the flow would cost next to nothing.
+    let m = Model.new("big")
+    let open = m.vars("open", 3, kind: .Binary)
+    let a = m.var("a")
+    let b = m.var("b")
+    let c = m.var("c")
+    m.constrain("a_open", a.minus(open[0].times(1e9)).le(3.0))
+    m.constrain("b_open", b.minus(sum(open).times(1e9)).le(3.0))
+    m.constrain("c_open", c.minus(open[2].times(3.7e8)).le(0.0))
+    m.constrain("need", a.times(2.0).plus(b).plus(c).ge(10.0))
+    m.minimize(open[0].times(2.0).plus(open[1].times(2000.0)).plus(open[2].times(20.0)).plus(a.times(2.0)).plus(c.times(2.0)))
+    let s = m.solve()
+    assert s.status == .Optimal
+    assert s.value(open[0]) == 1.0
+    assert near(s.objective, 2.0)
+}
+
+test "a bound just above zero is not zero for a big coefficient" {
+    // Presolve finds open >= 0.0000005.
+    let m = Model.new("just")
+    let open = m.binary("open")
+    let flow = m.var("flow", lower: 50.0)
+    m.constrain("only_open", flow.minus(open.times(1e8)).le(0.0))
+    m.minimize(open.times(6.0).plus(flow))
+    assert near(m.solve().objective, 56.0)
+}
+
+/// Whether the values, duals and reduced costs of `s` together prove it optimal.
+priv fn proves_itself(m: Model, s: Solution) -> bool {
+    let p = m.to_problem()
+    let flip: f64 = if m.sense == .Maximize { -1.0 } else { 1.0 }
+    if s.status != .Optimal || p.violation(s.values) > 1e-6 { return false }
+    for i in 0..p.row_count() {
+        // A dual needs its row to be at the side it pays for.
+        let y = s.duals[i] * flip
+        if y > 1e-6 && s.row_values[i] > p.row_lower[i] + 1e-6 { return false }
+        if y < -1e-6 && s.row_values[i] < p.row_upper[i] - 1e-6 { return false }
+    }
+    for j in 0..p.col_count() {
+        let d = p.cost[j]
+        for k in p.cols.start[j]..p.cols.start[j + 1] { d -= p.cols.value[k] * s.duals[p.cols.index[k].to_u64()] * flip }
+        if (d - s.reduced_costs[j] * flip).abs() > 1e-6 { return false }
+        if d > 1e-6 && s.values[j] > p.lower[j] + 1e-6 { return false }
+        if d < -1e-6 && s.values[j] < p.upper[j] - 1e-6 { return false }
+    }
+    true
+}
+
+test "duals hold for the model as written, whatever was simplified away" {
+    // One of everything: fixed, singleton rows, a forcing row, pairs, multiples, slacks, free columns.
+    let m = Model.new("all")
+    let x = m.vars("x", 8)
+    let free = m.var("free", lower: -INF)
+    m.constrain("least", x[0].times(2.0).ge(3.0))
+    m.constrain("most", x[1].times(-1.0).ge(-4.0))
+    m.constrain("nothing", x[2].plus(x[3]).le(0.0))
+    m.constrain("pair", x[4].minus(x[5].times(2.0)).equals(1.0))
+    let one = m.constrain("one", x[0].plus(x[1]).plus(x[4]).ge(6.0))
+    m.constrain("two", x[0].plus(x[1]).plus(x[4]).times(-2.0).le(-13.0))
+    m.constrain("slack", x[5].plus(x[6]).plus(x[0]).equals(5.0))
+    m.constrain("free", free.minus(x[7]).plus(x[1]).equals(2.0))
+    m.constrain("tie", free.plus(x[7].times(3.0)).ge(1.0))
+    m.minimize(sum([x[j].times((1 + j * 5 % 7).to_f64()) for j in 0..8u64]).plus(free.times(0.5)).minus(x[2].times(9.0)))
+    let s = m.solve()
+    assert proves_itself(m, s)
+    // "two" asks for more than "one", so it is the one that pays.
+    assert near(s.dual(one), 0.0)
+}
+
+/// A whole number below `n`, and the next state of the noise it comes from.
+@overflow(wrap) priv fn draw(mut state: u64, n: u64) -> u64 {
+    state = state ^ (state >> 12)
+    state = state ^ (state << 25)
+    state = state ^ (state >> 27)
+    ((state * 2_685_821_657_736_338_717) >> 33) % n
+}
+
+/// A linear model that has an optimum, full of short rows, equations and tight sides.
+priv fn random_model(mut state: u64) -> Model {
+    let m = Model.new("random")
+    let n = 2 + draw(mut state, 12)
+    // A point that every row lets through.
+    let point: Vec<f64> = [std.f64.max(draw(mut state, 7).to_f64() - 3.0, 0.0) for _ in 0..n]
+    let x: Vec<Var> = []
+    for j in 0..n {
+        let upper = if draw(mut state, 3) == 0 { point[j] + draw(mut state, 3).to_f64() } else { INF }
+        x.push(m.var("x$j", upper: upper))
+    }
+    for i in 0..1 + draw(mut state, 12) {
+        let e = Expr.new()
+        for _ in 0..1 + draw(mut state, 4) {
+            let a = draw(mut state, 9).to_f64() - 3.0
+            e.add(x[draw(mut state, n)].times(if a == 0.0 { 6.0 } else { a }))
+        }
+        let here: f64 = 0.0
+        for t in e.terms { here += t.coef * point[t.x.index.to_u64()] }
+        let room = draw(mut state, 3).to_f64()
+        let c = match draw(mut state, 5) {
+            0 | 1 => e.equals(here),
+            2 => e.le(here + room),
+            3 => e.ge(here - room),
+            _ => e.between(here - room, here + 2.0),
+        }
+        m.constrain("r$i", c)
+    }
+    // No cost is negative, so there is a best value.
+    m.minimize(sum([x[j].times(draw(mut state, 6).to_f64()) for j in 0..n]))
+    m
+}
+
+test "duals of random linear models prove them optimal" (seed: u64) {
+    let state = seed | 1
+    for _ in 0..200u64 {
+        let m = random_model(mut state)
+        assert proves_itself(m, m.solve())
+    }
+}

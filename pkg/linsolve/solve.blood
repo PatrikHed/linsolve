@@ -150,30 +150,69 @@ priv fn empty_solution(status: Status, bound: f64) -> Solution {
     Solution { status, objective: std.f64.NAN, bound, values: [], row_values: [], duals: [], reduced_costs: [], nodes: 0, iterations: 0, seconds: 0.0 }
 }
 
+/// Solves a model without integer variables: first a simplified one, and then the model itself from
+/// the basis that gives. The second solve is there for the duals, which are those of the model as
+/// written, and hardly takes any steps. When the simplified model has no optimum, the second solve
+/// starts afresh, as simplifying may turn a near miss into an infeasible model. That one's verdict
+/// stands only if the second solve reaches none.
 priv fn solve_linear(p: lp.Problem, deadline: u64) -> Solution {
+    let small = mip.presolve(p)
     let s = lp.Simplex.new(p)
     s.deadline = deadline
-    let status = s.solve()
-    let out = empty_solution(.Unproved, -INF)
-    out.iterations = s.iterations
-    match status {
-        .Infeasible | .Cutoff => {
-            out.status = .Infeasible
-            out.bound = INF
+    let hopeless = small.infeasible
+    let shrunk = small.p.col_count() < p.col_count() || small.p.row_count() < p.row_count()
+    if shrunk && !small.infeasible && (small.p.row_count() > 0 || small.p.col_count() == 0) {
+        let first = lp.Simplex.new(small.p)
+        first.deadline = deadline
+        let status = first.solve()
+        s.iterations = first.iterations
+        if status == .Optimal {
+            s.load_basis(small.restore_basis(first))
+            s.perturb = false
         }
-        .Unbounded => out.status = .Unbounded,
-        .TimeLimit | .IterationLimit => out.status = .TimeLimit,
-        .Trouble => out.status = .Unproved,
-        .Optimal => {
-            out.status = .Optimal
-            // Rounding may leave a value a hair outside its bounds.
-            for j in 0..s.n { out.values.push(std.f64.min(std.f64.max(s.value(j), p.lower[j]), p.upper[j])) }
-            out.objective = p.objective(out.values)
-            out.bound = out.objective
-            out.duals = [s.row_dual(i) for i in 0..s.m]
-            out.reduced_costs = [s.reduced_cost(j) for j in 0..s.n]
-        }
+        hopeless = status == .Infeasible
     }
+    let status = s.solve()
+    if status == .Trouble && hopeless { status = .Infeasible }
+    let values = if status == .Optimal { values_of(s, p) } else { [] }
+    // The solver works with scaled rows, where a coefficient of 1e11 makes a real miss look tiny.
+    for tol in [1e-9f64, 1e-11] {
+        if status != .Optimal || p.row_error(values) <= 1e-7 { break }
+        let state = s.save_basis()
+        s.primal_tol = tol
+        if s.solve() != .Optimal {
+            // As good as it gets.
+            s.load_basis(state)
+            s.primal_tol = 1e-7
+            status = s.solve()
+            break
+        }
+        values = values_of(s, p)
+    }
+    let out = without_values(status, s.iterations)
+    if status == .Optimal {
+        out.values = values_of(s, p)
+        out.objective = p.objective(out.values)
+        out.bound = out.objective
+        out.duals = [s.row_dual(i) for i in 0..s.m]
+        out.reduced_costs = [s.reduced_cost(j) for j in 0..s.n]
+    }
+    out
+}
+
+/// The values the simplex ended with. Rounding may leave one a hair outside its bounds.
+priv fn values_of(s: lp.Simplex, p: lp.Problem) -> Vec<f64> { [std.f64.min(std.f64.max(s.value(j), p.lower[j]), p.upper[j]) for j in 0..s.n] }
+
+/// What a simplex status means for the model, with the values still to fill in.
+priv fn without_values(status: lp.Status, iterations: u64) -> Solution {
+    let out = match status {
+        .Infeasible | .Cutoff => empty_solution(.Infeasible, INF),
+        .Unbounded => empty_solution(.Unbounded, -INF),
+        .TimeLimit | .IterationLimit => empty_solution(.TimeLimit, -INF),
+        .Trouble => empty_solution(.Unproved, -INF),
+        .Optimal => empty_solution(.Optimal, -INF),
+    }
+    out.iterations = iterations
     out
 }
 

@@ -92,7 +92,15 @@ pub struct Simplex {
     pub dual_objective: f64
 }
 
-/// Powers of two that bring the entries of each row and column near one.
+/// How little the smallest entry of a row or column counts in its scale, as a share of the largest.
+/// Without a limit a few tiny entries, which hardly matter, would blow up all the others.
+priv const LEAST: f64 = 0.3
+
+/// The scale that puts entries from `lo` to `hi` around one.
+@inline priv fn middle(lo: f64, hi: f64) -> f64 { 1.0 / (std.f64.max(lo, LEAST * hi) * hi).sqrt() }
+
+/// Powers of two that bring the entries of each row and column near one. Integer columns are never
+/// scaled up, as that would let them end up further from their bounds than a search can accept.
 priv fn scale_factors(p: Problem) -> (Vec<f64>, Vec<f64>) {
     let n = p.col_count()
     let m = p.row_count()
@@ -116,7 +124,7 @@ priv fn scale_factors(p: Problem) -> (Vec<f64>, Vec<f64>) {
                 rmax[i] = std.f64.max(rmax[i], v)
             }
         }
-        for i in 0..m { if rmax[i] > 0.0 { row[i] = 1.0 / (rmin[i] * rmax[i]).sqrt() } }
+        for i in 0..m { if rmax[i] > 0.0 { row[i] = middle(rmin[i], rmax[i]) } }
         for j in 0..n {
             let cmin: f64 = INF
             let cmax: f64 = 0.0
@@ -125,7 +133,7 @@ priv fn scale_factors(p: Problem) -> (Vec<f64>, Vec<f64>) {
                 cmin = std.f64.min(cmin, v)
                 cmax = std.f64.max(cmax, v)
             }
-            if cmax > 0.0 { col[j] = 1.0 / (cmin * cmax).sqrt() }
+            if cmax > 0.0 { col[j] = limit(p, j, middle(cmin, cmax)) }
         }
     }
     // Finish with the largest entry of each column at one.
@@ -135,10 +143,12 @@ priv fn scale_factors(p: Problem) -> (Vec<f64>, Vec<f64>) {
         for k in p.cols.start[j]..p.cols.start[j + 1] {
             cmax = std.f64.max(cmax, p.cols.value[k].abs() * row[p.cols.index[k].to_u64()])
         }
-        if cmax > 0.0 { col[j] = power_of_two(1.0 / cmax) }
+        if cmax > 0.0 { col[j] = limit(p, j, power_of_two(1.0 / cmax)) }
     }
     (move col, move row)
 }
+
+@inline priv fn limit(p: Problem, j: u64, scale: f64) -> f64 { if p.integer[j] { std.f64.min(scale, 1.0) } else { scale } }
 
 /// The power of two nearest below `v`, from 2^-20 to 2^20.
 priv fn power_of_two(v: f64) -> f64 {
@@ -178,7 +188,7 @@ pub fn Simplex.new_scaled(p: Problem, scale: [f64]) -> Simplex {
             hi[i] = std.f64.max(hi[i], v)
         }
     }
-    for i in 0..m { if row[i] == 0.0 { row[i] = if hi[i] > 0.0 { power_of_two(1.0 / (lo[i] * hi[i]).sqrt()) } else { 1.0 } } }
+    for i in 0..m { if row[i] == 0.0 { row[i] = if hi[i] > 0.0 { power_of_two(middle(lo[i], hi[i])) } else { 1.0 } } }
     build(p, move col, move row)
 }
 
@@ -439,7 +449,29 @@ pub fn Simplex.compute_primal(mut s: Simplex) {
     for i in 0..s.m { if s.state[s.n + i] != BASIC { s.tau.val[i] -= s.x[s.n + i] } }
     s.tau.packed = false
     s.factor.ftran(mut s.tau, 1.0, false)
-    for r in 0..s.m { s.x[s.head[r].to_u64()] = s.tau.val[r] }
+    let top: f64 = 0.0
+    for r in 0..s.m {
+        s.x[s.head[r].to_u64()] = s.tau.val[r]
+        top = std.f64.max(top, s.tau.val[r].abs())
+    }
+    s.tau.packed = false
+    s.tau.clear()
+    // The error of each value is relative to the largest one, so next to huge values the small ones
+    // can be far off. Solving once more for what the rows still miss puts them right.
+    if top > 1e7 { s.refine() }
+}
+
+/// Corrects the basic variables by what the rows miss.
+priv fn Simplex.refine(mut s: Simplex) {
+    for j in 0..s.n {
+        let v = s.x[j]
+        if v == 0.0 { continue }
+        for k in s.a.start[j]..s.a.start[j + 1] { s.tau.val[s.a.index[k].to_u64()] -= v * s.a.value[k] }
+    }
+    for i in 0..s.m { s.tau.val[i] -= s.x[s.n + i] }
+    s.tau.packed = false
+    s.factor.ftran(mut s.tau, 1.0, false)
+    for r in 0..s.m { s.x[s.head[r].to_u64()] += s.tau.val[r] }
     s.tau.packed = false
     s.tau.clear()
 }

@@ -247,13 +247,34 @@ priv fn set_objective(mut m: Model, e: Expr, sense: Sense) {
     m.sense = sense
 }
 
-/// The model as matrices, always a minimisation.
+/// Coefficients up to this size are dropped when their row has others a billion times larger.
+priv const TINY: f64 = 1e-9
+/// Coefficients up to this size are always dropped.
+priv const NOISE: f64 = 1e-14
+
+/// The rows without what rounding leaves of sums that should be zero. Taken for a real coefficient,
+/// 1e-17 in an equation would let its variable make up for anything.
+priv fn clean_rows(rows: lp.Sparse) -> lp.Sparse {
+    let out = lp.Sparse.new()
+    for i in 0..rows.len() {
+        let top: f64 = 0.0
+        for k in rows.start[i]..rows.start[i + 1] { top = std.f64.max(top, rows.value[k].abs()) }
+        for k in rows.start[i]..rows.start[i + 1] {
+            let v = rows.value[k]
+            if v.abs() > TINY || v.abs() > std.f64.max(TINY * top, NOISE) { out.push(rows.index[k], v) }
+        }
+        out.finish_vector()
+    }
+    out
+}
+
+/// The model as matrices, always a minimisation. Leaves out coefficients that are rounding noise.
 pub fn Model.to_problem(m: Model) -> lp.Problem {
     let flip: f64 = if m.sense == .Maximize { -1.0 } else { 1.0 }
     let lower = m.lower.clone()
     let upper = m.upper.clone()
     lp.Problem {
-        cols: m.rows.transpose(m.lower.len())
+        cols: clean_rows(m.rows).transpose(m.lower.len())
         cost: [c * flip for c in m.cost]
         lower: move lower
         upper: move upper

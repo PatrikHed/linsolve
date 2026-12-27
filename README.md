@@ -89,7 +89,7 @@ blood build linsolve_cli.main -o linsolve
 
 ## What it does inside
 
-- **Linear models:** a bounded dual simplex with steepest-edge pricing and bound flipping, a primal simplex to clean up, and a sparse LU factorisation with Forrest–Tomlin updates.
+- **Linear models:** presolve, a bounded dual simplex with steepest-edge pricing and bound flipping, a primal simplex to clean up, and a sparse LU factorisation with Forrest–Tomlin updates. Duals and reduced costs are always those of the model as you wrote it.
 - **Integer models:** presolve, rounding, zero-half and cover cuts, branch and bound with reliability branching, cuts learnt from closed nodes, dives, neighbourhood searches and restarts.
 
 ## How fast it is
@@ -99,14 +99,16 @@ Measured on an Apple M4 against HiGHS 1.16.1, with a limit of 10 seconds per mod
 | Models | | Solved | Time |
 | --- | --- | --- | --- |
 | 24 typical models: facility location, lot sizing, rosters, scheduling, routing, squad selection | HiGHS, 1 thread | 20 | 0.64 s |
-| | LinSolve, 1 thread | 20 | 0.52 s |
-| | LinSolve, 10 threads | 21 | 0.40 s |
+| | LinSolve, 1 thread | 20 | 0.59 s |
+| | LinSolve, 10 threads | 21 | 0.44 s |
 | 55 models from MIPLIB and the HiGHS test set | HiGHS, 1 thread | 32 | 1.35 s |
-| | LinSolve, 1 thread | 26 | 1.41 s |
+| | LinSolve, 1 thread | 28 | 1.28 s |
 
-LinSolve was tuned on these same models, so expect somewhat less on others. HiGHS is the stronger solver on hard models: it solved `10teams` in half a second, for example, where LinSolve had not found the best solution after ten. On linear models the two take about the same time in total.
+LinSolve was tuned on these same models, so expect somewhat less on others. HiGHS is the stronger solver on hard models: it solved `10teams` in half a second, for example, where LinSolve had not found the best solution after ten. On 21 linear models from Netlib and Mészáros's collection of difficult ones, the average is close (0.19 s for HiGHS, 0.21 s for LinSolve), but HiGHS is faster on most of the larger ones, and needs 12 s for all of them where LinSolve needs 19 s.
 
-The answers were compared with those of HiGHS on more than 12,000 small random models, and none of them differ in this version.
+The answers were compared with those of HiGHS on more than 12,000 small random integer models and 60,000 linear ones. The only wrong answers were on linear models with coefficients around 0.00001 or smaller next to ordinary ones.
+
+Integer variables are exactly whole in every solution. Coefficients of a billion and more on yes/no variables are still best avoided: in a test with 6,000 small models full of them, 3 answers were wrong.
 
 ## Limits
 

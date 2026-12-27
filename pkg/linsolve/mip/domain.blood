@@ -7,6 +7,14 @@ pub const INT_TOL: f64 = 1e-6
 /// How far a row or bound may be violated.
 pub const FEAS_TOL: f64 = 1e-6
 
+/// The bound on an integer column that follows from `v`, which is what a row allows a column with
+/// coefficient `a`. How close to whole counts as whole depends on `a`: a limit of 1e-6 on a column
+/// that weighs 1e9 is a shortfall of 1000, and not 0.
+pub fn whole_bound(v: f64, a: f64, is_upper: bool) -> f64 {
+    let tol = std.f64.min(INT_TOL, std.f64.max(FEAS_TOL / a.abs(), 1e-11 + 1e-13 * v.abs()))
+    if is_upper { (v + tol).floor() } else { (v - tol).ceil() }
+}
+
 @derive(Copy) pub struct Change {
     pub col: u32
     pub is_upper: bool
@@ -209,6 +217,6 @@ priv fn propagate_row(mut d: Domain, p: linsolve.lp.Problem, rows: linsolve.lp.S
         let old = if a > 0.0 { hi } else { lo }
         if !old.is_infinite() && (old - v).abs() < 0.05 * std.f64.max(hi - lo, 1e-3) { return }
         v += if a > 0.0 { 1e-9 * std.f64.max(1.0, v.abs()) } else { -1e-9 * std.f64.max(1.0, v.abs()) }
-    }
+    } else { v = whole_bound(v, a, a > 0.0) }
     d.tighten(p, col, a > 0.0, v)
 }

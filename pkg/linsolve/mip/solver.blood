@@ -395,24 +395,21 @@ pub fn Solver.lp_point(s: Solver) -> Vec<f64> { [s.lp.value(j) for j in 0..s.p.c
 // Solutions
 // ---------------------------------------------------------------------------
 
-/// Takes `x` as the new best if it is feasible and better. Integers are rounded when the rows still
-/// hold afterwards; otherwise they stay within `INT_TOL` of whole.
+/// Takes `x` as the new best if it is feasible and better, with its integers rounded. The rows must
+/// hold after rounding: a binary of 1e-7 lets a coefficient of 1e9 cheat by 100.
 pub fn Solver.offer(mut s: Solver, move x: Vec<f64>) -> bool {
-    let gap: f64 = 0.0
     for j in 0..x.len() {
         x[j] = std.f64.min(std.f64.max(x[j], s.p.lower[j]), s.p.upper[j])
-        if s.p.integer[j] { gap = std.f64.max(gap, (x[j] - x[j].round()).abs()) }
+        if !s.p.integer[j] { continue }
+        let v = x[j].round()
+        if (x[j] - v).abs() > 1e-5 { return false }
+        x[j] = v
     }
-    if gap > 1e-5 { return false }
-    let whole = [if s.p.integer[j] { x[j].round() } else { x[j] } for j in 0..x.len()]
-    if !is_feasible(s.p, whole) {
-        if gap > INT_TOL || !is_feasible(s.p, x) { return false }
-        whole = move x
-    }
-    let z = s.p.objective(whole)
+    if !is_feasible(s.p, x) { return false }
+    let z = s.p.objective(x)
     if s.best < INF && z >= s.best - 1e-9 * std.f64.max(1.0, s.best.abs()) { return false }
     s.best = z
-    s.best_x = move whole
+    s.best_x = move x
     true
 }
 
@@ -455,6 +452,18 @@ pub fn Solver.complete(mut s: Solver, x: [f64]) -> bool {
     found
 }
 
+/// `complete`, and then back to the root LP. Returns how the search ends when that ends it.
+priv fn Solver.complete_at_root(mut s: Solver, x: [f64]) -> Option<Stage> {
+    let root = s.lp.snapshot()
+    s.complete(x)
+    s.lp.restore(root)
+    match s.solve_lp(std.u64.MAX) {
+        .Optimal => .None,
+        .TimeLimit | .IterationLimit => .Some(.Done { status: .TimeLimit }),
+        _ => .Some(finish(s)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Search
 // ---------------------------------------------------------------------------
@@ -477,17 +486,17 @@ pub fn run_root(mut s: Solver, start: [f64]) -> Stage {
     note_root(mut s)
 
     if start.len() == s.p.col_count() {
-        let root = s.lp.snapshot()
-        s.complete(start)
-        s.lp.restore(root)
-        if s.solve_lp(std.u64.MAX) != .Optimal { return finish(s) }
+        if s.complete_at_root(start) is .Some(end) { return end }
     }
     s.find_fracs()
     if s.fracs.len() == 0 {
         let point = s.lp_point()
-        if s.offer(move point) { return .Done { status: .Optimal } }
-        let point = s.lp_point()
-        if s.complete(point) { return .Done { status: .Optimal } }
+        if !s.offer(move point) {
+            let point = s.lp_point()
+            if s.complete_at_root(point) is .Some(end) { return end }
+            s.find_fracs()
+        }
+        if s.root_bound >= s.cutoff() { return finish(s) }
     }
     if s.o.cuts {
         cut_loop(mut s)
@@ -495,7 +504,8 @@ pub fn run_root(mut s: Solver, start: [f64]) -> Stage {
         if s.out_of_time() { return .Done { status: .TimeLimit } }
         if s.fracs.len() == 0 {
             let point = s.lp_point()
-            if s.offer(move point) { return .Done { status: .Optimal } }
+            let _ = s.offer(move point)
+            if s.root_bound >= s.cutoff() { return finish(s) }
         }
     }
     if s.o.heuristics {
@@ -778,11 +788,15 @@ priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 {
         s.find_fracs()
         if s.fracs.len() == 0 {
             let point = s.lp_point()
-            if !s.offer(move point) {
+            choice = nearly_whole(s, point)
+            if !s.offer(point.clone()) {
                 // Rounding broke a row: let the LP choose the continuous part again.
-                let point = s.lp_point()
-                if !s.complete(point) && z < s.cutoff() - 1e-6 * std.f64.max(1.0, z.abs()) { s.unproved = true }
+                s.complete(point)
             }
+            if z >= s.cutoff() - 1e-6 * std.f64.max(1.0, z.abs()) { return linsolve.lp.NONE }
+            // Being a hair off whole gains something here, so rule that out.
+            if choice.col != linsolve.lp.NONE { break }
+            s.unproved = true
             return linsolve.lp.NONE
         }
         try_rounding(mut s)
@@ -850,12 +864,32 @@ priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 {
     next
 }
 
-/// Whether the bounds now exclude the LP's current point.
+/// The integer column whose distance from a whole number moves the rows the most, with a value
+/// strictly between the two whole numbers to branch on.
+priv fn nearly_whole(s: Solver, x: [f64]) -> Choice {
+    let out = Choice { col: linsolve.lp.NONE, value: 0.0, down: -INF, up: -INF }
+    let most: f64 = 1e-9
+    for j in 0..x.len() {
+        if !s.p.integer[j] || s.dom.lower[j] == s.dom.upper[j] { continue }
+        let off = (x[j] - x[j].round()).abs()
+        if off == 0.0 { continue }
+        let top = s.p.cost[j].abs()
+        for k in s.p.cols.start[j]..s.p.cols.start[j + 1] { top = std.f64.max(top, s.p.cols.value[k].abs()) }
+        if off * top <= most { continue }
+        most = off * top
+        out.col = j.to_u32()
+        out.value = std.f64.min(std.f64.max(x[j].floor(), s.dom.lower[j]), s.dom.upper[j] - 1.0) + 0.5
+    }
+    out
+}
+
+/// Whether the bounds now exclude the LP's current point, by more than the LP itself lets pass.
 pub fn Solver.moved_off_point(s: Solver) -> bool {
     for c in s.dom.touched {
         let j = c.to_u64()
         let v = s.lp.value(j)
-        if v < s.dom.lower[j] - 1e-6 || v > s.dom.upper[j] + 1e-6 { return true }
+        let slack = std.f64.max(1e-6, 2.0 * s.lp.primal_tol * s.lp.scale[j])
+        if v < s.dom.lower[j] - slack || v > s.dom.upper[j] + slack { return true }
     }
     false
 }

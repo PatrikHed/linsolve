@@ -231,3 +231,25 @@ test "a continuous column between whole limits becomes whole" {
     let q = presolve(p)
     for k in 0..q.origin.len() { if q.origin[k] == 1 { assert !q.p.integer[k] } }
 }
+
+test "a basis of the simplified problem becomes an optimal one of the original" (seed: u64) {
+    let r = Noise { s: seed | 1 }
+    for round in 0..150u64 {
+        let p = random_problem(mut r, 2 + round % 9, 0, 1 + round % 7)
+        let small = presolve(p)
+        if small.infeasible { continue }
+        let first = linsolve.lp.Simplex.new(small.p)
+        if first.solve() != .Optimal { continue }
+        let state = small.restore_basis(first)
+        let basics: u64 = 0
+        for v in state { if v == linsolve.lp.BASIC { basics += 1 } }
+        assert basics == p.row_count()
+        let s = linsolve.lp.Simplex.new(p)
+        s.load_basis(state)
+        s.refactor()
+        assert s.factor.dropped.len() == 0
+        s.compute_primal()
+        s.compute_dual()
+        assert s.primal_infeasibility() <= 1e-6 && s.dual_infeasibility() <= 1e-6
+    }
+}

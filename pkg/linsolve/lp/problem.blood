@@ -57,6 +57,30 @@ pub fn Problem.violation(p: Problem, x: [f64]) -> f64 {
     worst
 }
 
+/// The largest amount by which a row is broken, as a share of the largest number in that row (or of
+/// one, if that is more).
+pub fn Problem.row_error(p: Problem, x: [f64]) -> f64 {
+    let act: Vec<f64> = Vec.filled(p.row_lower.len(), 0.0)
+    let size: Vec<f64> = Vec.filled(p.row_lower.len(), 1.0)
+    for j in 0..p.cost.len() {
+        if x[j] == 0.0 { continue }
+        for k in p.cols.start[j]..p.cols.start[j + 1] {
+            let i = p.cols.index[k].to_u64()
+            let v = x[j] * p.cols.value[k]
+            act[i] += v
+            size[i] = std.f64.max(size[i], v.abs())
+        }
+    }
+    let worst: f64 = 0.0
+    for i in 0..act.len() {
+        let miss = std.f64.max(p.row_lower[i] - act[i], act[i] - p.row_upper[i])
+        if miss <= 0.0 { continue }
+        let side = if act[i] < p.row_lower[i] { p.row_lower[i] } else { p.row_upper[i] }
+        worst = std.f64.max(worst, miss / std.f64.max(size[i], side.abs()))
+    }
+    worst
+}
+
 /// The largest distance of an integer column from an integer.
 pub fn Problem.integer_gap(p: Problem, x: [f64]) -> f64 {
     let worst: f64 = 0.0

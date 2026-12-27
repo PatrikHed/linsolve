@@ -1,0 +1,195 @@
+/// Turning the optimal basis of a presolved linear problem into one of the original.
+///
+/// `Presolved.expand` needs only values. Duals need more: a row that presolve dropped may well be
+/// the one that holds a column in place. So presolve notes each reduction with the data of that
+/// moment, and `restore_basis` replays the notes backwards, keeping the duals and reduced costs right
+/// after every step. What comes out is optimal but for rounding, so a simplex solve that starts from
+/// it on the original problem has next to nothing to do.
+namespace linsolve.mip
+
+/// A reduction of a linear problem. `from..to` are places in `Work.kept`.
+@derive(Copy) priv enum Step {
+    /// Row `row` could not bind.
+    Loose { row: u32 }
+    /// Row `row` with one entry `coef` became bounds of `col`; `lower` and `upper` say which of them
+    /// it tightened.
+    Bounds { row: u32, col: u32, coef: f64, lower: bool, upper: bool }
+    /// Row `row`, listed in `from..to`, only fits with its columns at their ends. They are fixed by
+    /// the steps after this one. `at_low` says that its activity is the least possible.
+    Forcing { row: u32, at_low: bool, from: u64, to: u64 }
+    /// Column `col`, listed in `from..to`, was fixed at the bound `state` says.
+    Fixed { col: u32, state: u8, cost: f64, from: u64, to: u64 }
+    /// Column `col` with the one entry `coef` became the slack of equation `row`.
+    Slack { row: u32, col: u32, coef: f64, cost: f64 }
+    /// Equation `row` gave column `gone`, listed without that row in `from..to`, as `slope` times
+    /// `stay` plus a constant. `lower` and `upper` say which bounds of `stay` came from `gone`.
+    Pair { row: u32, gone: u32, stay: u32, coef: f64, slope: f64, cost: f64, lower: bool, upper: bool, from: u64, to: u64 }
+    /// Equation `row` implied the bounds of column `col`, listed without that row in `from..to`, and
+    /// gave its value.
+    Free { row: u32, col: u32, coef: f64, cost: f64, from: u64, to: u64 }
+    /// Row `row` is `ratio` times row `into`, and gave it the sides `lower` and `upper` say.
+    Merged { row: u32, into: u32, ratio: f64, lower: bool, upper: bool }
+}
+
+/// Notes the live entries of column `j`, except in row `but`. The `col` of these is the row.
+priv fn keep_column(mut w: Work, j: u64, but: u64) -> (u64, u64) {
+    let from = w.kept.len()
+    if w.linear {
+        for i in w.cols[j] {
+            let iu = i.to_u64()
+            if !w.row_alive[iu] || iu == but { continue }
+            for e in w.rows[iu] { if e.col.to_u64() == j { w.kept.push(Entry { col: i, val: e.val }) } }
+        }
+    }
+    (from, w.kept.len())
+}
+
+/// The states, duals and reduced costs of a basis, in the units of `Work`.
+priv struct Point {
+    pub cols: Vec<u8>
+    pub rows: Vec<u8>
+    pub y: Vec<f64>
+    pub d: Vec<f64>
+}
+
+/// The bound a nonbasic variable rests on. With equal bounds the sign of `d` says which one matters.
+priv fn side_of(state: u8, d: f64) -> u8 {
+    if state != linsolve.lp.FIXED { return state }
+    if d >= 0.0 { linsolve.lp.AT_LOWER } else { linsolve.lp.AT_UPPER }
+}
+
+priv fn other_side(side: u8) -> u8 { if side == linsolve.lp.AT_LOWER { linsolve.lp.AT_UPPER } else { linsolve.lp.AT_LOWER } }
+
+/// A basis for the original problem from `s`, which holds an optimal one of the small problem. Fits
+/// `Simplex.load_basis`.
+pub fn Presolved.restore_basis(q: Presolved, s: linsolve.lp.Simplex) -> Vec<u8> {
+    let at_lower = linsolve.lp.AT_LOWER
+    let basic = linsolve.lp.BASIC
+    // A slack is minus its row's activity: at its lower bound the row is at its upper side.
+    let t = Point { cols: Vec.filled(q.col_count, at_lower), rows: Vec.filled(q.row_count, basic), y: Vec.filled(q.row_count, 0.0), d: Vec.filled(q.col_count, 0.0) }
+    for k in 0..q.origin.len() {
+        t.cols[q.origin[k].to_u64()] = s.state[k]
+        t.d[q.origin[k].to_u64()] = s.reduced_cost(k)
+    }
+    for k in 0..q.row_origin.len() {
+        t.rows[q.row_origin[k].to_u64()] = s.state[s.n + k]
+        t.y[q.row_origin[k].to_u64()] = s.row_dual(k)
+    }
+    let k = q.steps.len()
+    while k > 0 {
+        k -= 1
+        undo_step(mut t, q.steps[k], q.kept)
+    }
+    let Point { cols, rows, .. } = move t
+    cols.append_move(move rows)
+    cols
+}
+
+/// `cost` minus what the duals pay for the entries.
+priv fn price_out(t: Point, cost: f64, entries: [Entry]) -> f64 {
+    let v = cost
+    for e in entries { v -= t.y[e.col.to_u64()] * e.val }
+    v
+}
+
+priv fn undo_step(mut t: Point, step: Step, kept: [Entry]) {
+    let basic = linsolve.lp.BASIC
+    let at_lower = linsolve.lp.AT_LOWER
+    let at_upper = linsolve.lp.AT_UPPER
+    match step {
+        .Loose { row } => {
+            t.rows[row.to_u64()] = basic
+            t.y[row.to_u64()] = 0.0
+        }
+        .Bounds { row, col, coef, lower, upper } => {
+            let i = row.to_u64()
+            let j = col.to_u64()
+            t.rows[i] = basic
+            t.y[i] = 0.0
+            let side = side_of(t.cols[j], t.d[j])
+            if (side == at_lower && lower) || (side == at_upper && upper) {
+                // The row holds the column, not a bound of its own.
+                t.rows[i] = if coef > 0.0 { other_side(side) } else { side }
+                t.y[i] = t.d[j] / coef
+                t.d[j] = 0.0
+                t.cols[j] = basic
+            }
+        }
+        .Forcing { row, at_low, from, to } => {
+            let i = row.to_u64()
+            t.rows[i] = basic
+            // The dual that makes every reduced cost fit its bound; the column that asks for the
+            // most becomes basic.
+            let y: f64 = 0.0
+            let first = to
+            for k in from..to {
+                let j = kept[k].col.to_u64()
+                if t.cols[j] == linsolve.lp.FIXED { continue }
+                let r = t.d[j] / kept[k].val
+                if (at_low && r < y) || (!at_low && r > y) {
+                    y = r
+                    first = k
+                }
+            }
+            t.y[i] = y
+            if first == to { return }
+            t.rows[i] = if at_low { at_lower } else { at_upper }
+            for k in from..to { t.d[kept[k].col.to_u64()] -= y * kept[k].val }
+            t.cols[kept[first].col.to_u64()] = basic
+            t.d[kept[first].col.to_u64()] = 0.0
+        }
+        .Fixed { col, state, cost, from, to } => {
+            t.cols[col.to_u64()] = state
+            t.d[col.to_u64()] = price_out(t, cost, kept[from..to])
+        }
+        .Slack { row, col, coef, cost } => {
+            let i = row.to_u64()
+            let j = col.to_u64()
+            let y = t.y[i]
+            if t.rows[i] == basic { t.cols[j] = basic } else {
+                // The row at its upper side means the column at its lower bound, for a positive entry.
+                let side = side_of(t.rows[i], 0.0 - y)
+                t.cols[j] = if coef > 0.0 { side } else { other_side(side) }
+            }
+            t.rows[i] = linsolve.lp.FIXED
+            t.d[j] = 0.0 - coef * y
+            t.y[i] = y + cost / coef
+        }
+        .Pair { row, gone, stay, coef, slope, cost, lower, upper, from, to } => {
+            let x = gone.to_u64()
+            let j = stay.to_u64()
+            let free = price_out(t, cost, kept[from..to])
+            let side = side_of(t.cols[j], t.d[j])
+            t.cols[x] = basic
+            t.d[x] = 0.0
+            if (side == at_lower && lower) || (side == at_upper && upper) {
+                t.cols[x] = if slope > 0.0 { side } else { other_side(side) }
+                t.d[x] = t.d[j] / slope
+                t.cols[j] = basic
+                t.d[j] = 0.0
+            }
+            t.rows[row.to_u64()] = linsolve.lp.FIXED
+            t.y[row.to_u64()] = (free - t.d[x]) / coef
+        }
+        .Free { row, col, coef, cost, from, to } => {
+            t.cols[col.to_u64()] = basic
+            t.d[col.to_u64()] = 0.0
+            t.rows[row.to_u64()] = linsolve.lp.FIXED
+            t.y[row.to_u64()] = price_out(t, cost, kept[from..to]) / coef
+        }
+        .Merged { row, into, ratio, lower, upper } => {
+            let i = row.to_u64()
+            let k = into.to_u64()
+            t.rows[i] = basic
+            t.y[i] = 0.0
+            if t.rows[k] == basic { return }
+            let side = side_of(t.rows[k], 0.0 - t.y[k])
+            if (side == at_lower && upper) || (side == at_upper && lower) {
+                t.rows[i] = if ratio > 0.0 { side } else { other_side(side) }
+                t.y[i] = t.y[k] / ratio
+                t.rows[k] = basic
+                t.y[k] = 0.0
+            }
+        }
+    }
+}
