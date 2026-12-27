@@ -170,7 +170,7 @@ priv fn move_basics(mut s: Simplex, step: f64) {
 /// How far the entering variable can go, and the slot that stops it (`m` when none does).
 priv fn primal_ratio(s: Simplex, up: f64) -> (u64, f64) {
     let updates = s.factor.updates
-    let tiny: f64 = if updates < 10 { 1e-9 } else if updates < 20 { 1e-8 } else { 1e-7 }
+    let tiny = s.pivot_tol * if updates < 10 { 1.0 } else if updates < 20 { 10.0 } else { 100.0 }
     let relaxed: f64 = INF
     for i in s.aq.idx {
         let iu = i.to_u64()

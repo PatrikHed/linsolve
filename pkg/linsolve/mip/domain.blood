@@ -11,7 +11,7 @@ pub const FEAS_TOL: f64 = 1e-6
 /// coefficient `a`. How close to whole counts as whole depends on `a`: a limit of 1e-6 on a column
 /// that weighs 1e9 is a shortfall of 1000, and not 0.
 pub fn whole_bound(v: f64, a: f64, is_upper: bool) -> f64 {
-    let tol = std.f64.min(INT_TOL, std.f64.max(FEAS_TOL / a.abs(), 1e-11 + 1e-13 * v.abs()))
+    let tol = std.f64.min(INT_TOL, std.f64.max(FEAS_TOL / a.abs(), 1e-14 * (1.0 + v.abs())))
     if is_upper { (v + tol).floor() } else { (v - tol).ceil() }
 }
 

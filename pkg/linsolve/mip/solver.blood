@@ -419,8 +419,8 @@ pub fn is_feasible(p: linsolve.lp.Problem, x: [f64]) -> bool {
     for i in 0..act.len() {
         let lo = p.row_lower[i]
         let hi = p.row_upper[i]
-        if hi < INF && act[i] > hi + FEAS_TOL * std.f64.max(1.0, hi.abs() * 1e-3) { return false }
-        if lo > -INF && act[i] < lo - FEAS_TOL * std.f64.max(1.0, lo.abs() * 1e-3) { return false }
+        if hi < INF && act[i] > hi + FEAS_TOL * std.f64.max(1.0, hi.abs() * 1e-5) { return false }
+        if lo > -INF && act[i] < lo - FEAS_TOL * std.f64.max(1.0, lo.abs() * 1e-5) { return false }
     }
     true
 }
@@ -439,14 +439,23 @@ pub fn Solver.complete(mut s: Solver, x: [f64]) -> bool {
     }
     let found = false
     if !s.dom.failed && s.dom.propagate(s.p, s.rows) {
+        // The bounds propagation finds for continuous columns have some room in them, which the LP
+        // would use. The rows say the same without it.
+        s.sync()
+        let loose = [j for j in 0..x.len() if !s.p.integer[j] && (s.dom.lower[j] != s.p.lower[j] || s.dom.upper[j] != s.p.upper[j])]
+        for j in loose { s.lp.set_bounds(j, s.p.lower[j], s.p.upper[j]) }
         // Tighter than usual: big coefficients turn small misses into broken rows.
-        let tol = s.lp.primal_tol
-        s.lp.primal_tol = 1e-9
-        if s.solve_lp(std.u64.MAX) == .Optimal {
+        let usual = s.lp.primal_tol
+        for tol in [1e-9f64, 1e-12] {
+            s.lp.primal_tol = tol
+            if s.solve_lp(std.u64.MAX) != .Optimal { break }
             let point = s.lp_point()
+            if s.p.objective(point) >= s.best { break }
             found = s.offer(move point)
+            if found { break }
         }
-        s.lp.primal_tol = tol
+        s.lp.primal_tol = usual
+        for j in loose { s.lp.set_bounds(j, s.dom.lower[j], s.dom.upper[j]) }
     }
     s.dom.undo_to(s.p, mark)
     found
@@ -789,11 +798,11 @@ priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 {
         if s.fracs.len() == 0 {
             let point = s.lp_point()
             choice = nearly_whole(s, point)
-            if !s.offer(point.clone()) {
-                // Rounding broke a row: let the LP choose the continuous part again.
-                s.complete(point)
-            }
-            if z >= s.cutoff() - 1e-6 * std.f64.max(1.0, z.abs()) { return linsolve.lp.NONE }
+            // When rounding breaks a row, let the LP choose the continuous part again.
+            let found = s.offer(point.clone()) || s.complete(point)
+            // A solution may end up a little worse than the bound. Without one, there is no such excuse.
+            let room = if found { 1e-6 } else { 1e-9 }
+            if z >= s.cutoff() - room * std.f64.max(1.0, z.abs()) { return linsolve.lp.NONE }
             // Being a hair off whole gains something here, so rule that out.
             if choice.col != linsolve.lp.NONE { break }
             s.unproved = true

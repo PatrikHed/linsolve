@@ -173,21 +173,20 @@ priv fn solve_linear(p: lp.Problem, deadline: u64) -> Solution {
         hopeless = status == .Infeasible
     }
     let status = s.solve()
+    if status == .Infeasible {
+        // Perhaps only because the entries that could mend a row were too small to pivot on, or
+        // because of the last digits of a side.
+        s.pivot_tol = 1e-12
+        s.wary = true
+        status = s.solve()
+        if status == .Trouble || (status == .Optimal && p.row_error(values_of(s, p)) > 1e-9) { status = .Infeasible }
+    }
     if status == .Trouble && hopeless { status = .Infeasible }
-    let values = if status == .Optimal { values_of(s, p) } else { [] }
-    // The solver works with scaled rows, where a coefficient of 1e11 makes a real miss look tiny.
-    for tol in [1e-9f64, 1e-11] {
-        if status != .Optimal || p.row_error(values) <= 1e-7 { break }
-        let state = s.save_basis()
-        s.primal_tol = tol
-        if s.solve() != .Optimal {
-            // As good as it gets.
-            s.load_basis(state)
-            s.primal_tol = 1e-7
-            status = s.solve()
-            break
-        }
-        values = values_of(s, p)
+    if status == .Optimal { status = polish(mut s, p) }
+    if status == .Unbounded && p.row_error(values_of(s, p)) > CREDIBLE {
+        s.primal_tol = 1e-13
+        status = s.solve()
+        if status == .Optimal || p.row_error(values_of(s, p)) > CREDIBLE { status = .Trouble }
     }
     let out = without_values(status, s.iterations)
     if status == .Optimal {
@@ -198,6 +197,61 @@ priv fn solve_linear(p: lp.Problem, deadline: u64) -> Solution {
         out.reduced_costs = [s.reduced_cost(j) for j in 0..s.n]
     }
     out
+}
+
+/// Makes an optimum as exact as it gets: the usual tolerances can hide a better basis when some
+/// coefficients are tiny. Mostly the basis is right already and this only checks it. Goes back to the
+/// last good optimum when a step takes long or makes matters worse. What is still far off then is no
+/// optimum at all.
+priv fn polish(mut s: lp.Simplex, p: lp.Problem) -> lp.Status {
+    s.wary = true
+    for tol in [1e-9f64, 1e-11, 1e-13] {
+        let error = error_of(s, p)
+        // The last one is for rows whose numbers are tiny once scaled.
+        if tol < 1e-11 && error <= 1e-9 { break }
+        let state = s.save_basis()
+        let (primal, dual) = (s.primal_tol, s.dual_tol)
+        let miss = s.primal_infeasibility()
+        s.primal_tol = tol
+        s.dual_tol = tol
+        // A miss that shows is worth as many steps as the solve took; checking is worth a few.
+        s.iteration_limit = s.iterations + 100 + if error > 1e-7 { s.iterations } else { s.iterations / 20 }
+        let status = s.solve()
+        if status != .Optimal && status != .Infeasible {
+            // The prices may be as good as they get; the values matter more.
+            s.dual_tol = dual
+            s.iteration_limit = s.iterations + 100
+            status = s.solve()
+        }
+        s.iteration_limit = std.u64.MAX
+        if status == .Optimal && error_of(s, p) <= std.f64.max(error, 1e-9) && s.primal_infeasibility() <= std.f64.max(miss, tol) { continue }
+        if error > CREDIBLE { return if status == .Infeasible { .Infeasible } else { .Trouble } }
+        s.load_basis(state)
+        s.primal_tol = primal
+        s.dual_tol = dual
+        return s.solve()
+    }
+    if error_of(s, p) > CREDIBLE { .Trouble } else { .Optimal }
+}
+
+/// The largest error, as a share of the numbers involved, that a result may have.
+priv const CREDIBLE: f64 = 1e-6
+
+/// How far off the values and the duals are, whichever is worse, as a share of the numbers involved.
+priv fn error_of(s: lp.Simplex, p: lp.Problem) -> f64 {
+    let worst = p.row_error(values_of(s, p))
+    for j in 0..s.n {
+        if s.state[j] != lp.BASIC { continue }
+        let d = p.cost[j]
+        let size = std.f64.max(d.abs(), 1.0)
+        for k in p.cols.start[j]..p.cols.start[j + 1] {
+            let v = p.cols.value[k] * s.row_dual(p.cols.index[k].to_u64())
+            d -= v
+            size = std.f64.max(size, v.abs())
+        }
+        worst = std.f64.max(worst, d.abs() / size)
+    }
+    worst
 }
 
 /// The values the simplex ended with. Rounding may leave one a hair outside its bounds.

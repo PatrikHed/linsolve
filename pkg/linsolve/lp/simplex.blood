@@ -86,6 +86,10 @@ pub struct Simplex {
     pub deadline: u64
     pub primal_tol: f64
     pub dual_tol: f64
+    /// Entries up to this size never become pivots.
+    pub pivot_tol: f64
+    /// Whether to double-check a verdict of `.Infeasible` against rounding.
+    pub wary: bool
     /// Whether the dual simplex may perturb costs before it starts.
     pub perturb: bool
     /// Dual objective in the scaled problem, kept current by the dual simplex.
@@ -257,6 +261,8 @@ priv fn build(p: Problem, move col: Vec<f64>, move row: Vec<f64>) -> Simplex {
         deadline: std.u64.MAX
         primal_tol: 1e-7
         dual_tol: 1e-7
+        pivot_tol: 1e-9
+        wary: false
         perturb: true
         dual_objective: 0.0
     }
@@ -393,22 +399,30 @@ pub fn Simplex.objective(s: Simplex) -> f64 {
 }
 
 /// A lower bound on the objective that holds for any reduced costs: each variable goes to
-/// whichever bound is cheapest. Uses the true costs, so perturbation does not spoil it.
+/// whichever bound is cheapest. Uses the true costs, so perturbation does not spoil it. A reduced
+/// cost that is wrong by a hair where there is no bound counts as if the variable could go as far as
+/// the largest value there is now.
 pub fn Simplex.safe_bound(s: Simplex) -> f64 {
     let sum: f64 = 0.0
+    let stray: f64 = 0.0
     for j in 0..s.n + s.m {
         let d = s.d[j] - (s.cost[j] - s.true_cost[j])
         if d > 0.0 {
             if s.lower[j] == -INF {
                 if d > 1e-9 { return -INF }
+                stray += d
             } else { sum += d * s.lower[j] }
         } else if d < 0.0 {
             if s.upper[j] == INF {
                 if d < -1e-9 { return -INF }
+                stray -= d
             } else { sum += d * s.upper[j] }
         }
     }
-    sum
+    if stray == 0.0 { return sum }
+    let top: f64 = 0.0
+    for v in s.x { top = std.f64.max(top, v.abs()) }
+    sum - stray * top
 }
 
 // ---------------------------------------------------------------------------
@@ -458,7 +472,7 @@ pub fn Simplex.compute_primal(mut s: Simplex) {
     s.tau.clear()
     // The error of each value is relative to the largest one, so next to huge values the small ones
     // can be far off. Solving once more for what the rows still miss puts them right.
-    if top > 1e7 { s.refine() }
+    if top > 1e7 || s.primal_tol < 1e-8 { s.refine() }
 }
 
 /// Corrects the basic variables by what the rows miss.
@@ -588,6 +602,31 @@ pub fn Simplex.dual_infeasibility(s: Simplex) -> f64 {
 /// Solves from the current basis. Changing bounds or costs between solves keeps the basis and its
 /// factors, so a small change takes few iterations.
 pub fn Simplex.solve(mut s: Simplex) -> Status {
+    let status = solve_loosely(mut s)
+    if status == .Optimal && s.dual_tol > FINE && s.dual_infeasibility() > FINE { sharpen(mut s) }
+    status
+}
+
+/// The size from which a reduced cost with the wrong sign is worth a few more steps.
+priv const FINE: f64 = 1e-10
+
+/// Makes reduced costs right that `dual_tol` lets pass. On a column that can move by billions, even
+/// 1e-8 is worth a lot. Whatever comes of it, the solution stays as good as it was.
+priv fn sharpen(mut s: Simplex) {
+    let (tol, limit) = (s.dual_tol, s.iteration_limit)
+    s.dual_tol = FINE
+    s.iteration_limit = std.num.min(limit, s.iterations + 100)
+    let state = s.save_basis()
+    let _ = s.primal_simplex(true)
+    s.dual_tol = tol
+    s.iteration_limit = limit
+    if s.primal_infeasibility() > s.primal_tol {
+        s.load_basis(state)
+        let _ = solve_loosely(mut s)
+    }
+}
+
+priv fn solve_loosely(mut s: Simplex) -> Status {
     for j in 0..s.n + s.m {
         if s.lower[j] > s.upper[j] + s.primal_tol { return .Infeasible }
         s.cost[j] = s.true_cost[j]

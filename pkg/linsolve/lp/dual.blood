@@ -175,6 +175,7 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
     let fresh = s.factor.updates == 0
     let trouble: u64 = 0
     let stalled: u64 = 0
+    let thin_pivots: u64 = 0
     // Far more steps than any sane solve takes: it is going in circles.
     let most = s.iterations + 20_000 + 50 * (s.m + s.n)
     while true {
@@ -213,8 +214,19 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
         let gap = if below { s.lower[p] - s.x[p] } else { s.x[p] - s.upper[p] }
         s.price()
         let q = dual_ratio(mut s, sign, gap)
+        let thin = q == NONE && fresh && thin_pivots < 20
+        if thin {
+            // No decent pivot, so take a poor one before giving up on the row.
+            thin_pivots += 1
+            q = thin_pivot(mut s, sign, gap)
+        }
         if q == NONE {
-            if fresh || confirm_infeasible(mut s, p) { return .Infeasible }
+            if (fresh && !s.wary && gap > 1e-14 * row_sizes(s)) || confirm_infeasible(mut s, p) { return .Infeasible }
+            if fresh {
+                // Rounding explains the miss. Leave the row at that and look at the others.
+                s.infeas[r] = 0.0
+                continue
+            }
             dual_rebuild(mut s)
             fresh = true
             continue
@@ -227,7 +239,13 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
         s.dens_aq = 0.9 * s.dens_aq + 0.1 * s.aq.density()
         let alpha = s.aq.val[r]
         let alpha_row = s.row.val[qu]
-        if (alpha - alpha_row).abs() > 1e-7 * (1.0 + alpha.abs()) || alpha.abs() < 1e-9 {
+        if thin {
+            if (alpha - alpha_row).abs() > 1e-3 * alpha.abs() {
+                if !s.wary || confirm_infeasible(mut s, p) { return .Infeasible }
+                s.infeas[r] = 0.0
+                continue
+            }
+        } else if (alpha - alpha_row).abs() > 1e-7 * (1.0 + alpha.abs()) || alpha.abs() < s.pivot_tol {
             trouble += 1
             if trouble > 50 { return .Trouble }
             if !fresh {
@@ -236,7 +254,7 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
                 fresh = true
                 continue
             }
-            if alpha.abs() < 1e-9 {
+            if alpha.abs() < s.pivot_tol {
                 // Nothing better is known about this row now; look at others first.
                 undo_flips(mut s)
                 s.infeas[r] = 0.0
@@ -301,10 +319,14 @@ priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
 }
 
 /// Whether, with fresh factors, the row of basic variable `p` alone shows that no point is feasible:
-/// moving every other variable to its best bound still leaves `p` outside its own.
+/// moving every other variable to its best bound still leaves `p` outside its own. A `wary` solver
+/// also wants the miss to be more than the last digits of the model's numbers could make up for; any
+/// solver, more than its own rounding does.
 priv fn confirm_infeasible(mut s: Simplex, p: u64) -> bool {
-    s.refactor()
-    s.compute_primal()
+    if s.factor.updates > 0 {
+        s.refactor()
+        s.compute_primal()
+    }
     let r = s.m
     for i in 0..s.m { if s.head[i].to_u64() == p { r = i } }
     if r == s.m { return false }
@@ -315,6 +337,9 @@ priv fn confirm_infeasible(mut s: Simplex, p: u64) -> bool {
     s.rho.add(r.to_u32(), 1.0)
     s.factor.btran(mut s.rho, s.dens_rho, false)
     s.price()
+    gap -= if s.wary { 1e-12 } else { 1e-14 } * row_sizes(s)
+    if gap <= s.primal_tol { return false }
+    let noise = pivot_noise(s)
     for j in s.row.idx {
         let ju = j.to_u64()
         let st = s.state[ju]
@@ -323,18 +348,57 @@ priv fn confirm_infeasible(mut s: Simplex, p: u64) -> bool {
         let a = if below { -s.row.val[ju] } else { s.row.val[ju] }
         let range = if a > 0.0 { s.upper[ju] - s.x[ju] } else { s.x[ju] - s.lower[ju] }
         if range <= 0.0 { continue }
-        if a.abs() <= 1e-9 && range == INF { continue }
+        if a.abs() <= noise && range == INF { continue }
         gap -= a.abs() * range
         if gap <= s.primal_tol { return false }
     }
     true
 }
 
+/// Entries of the pivot row up to this size may be nothing but rounding.
+priv fn pivot_noise(s: Simplex) -> f64 {
+    let top: f64 = 1.0
+    for i in s.rho.idx { top = std.f64.max(top, s.rho.val[i.to_u64()].abs()) }
+    1e-12 * top
+}
+
+/// The variable with the largest entry that `dual_ratio` passed over for being small, if it can mend
+/// the row by itself.
+priv fn thin_pivot(mut s: Simplex, sign: f64, gap: f64) -> u32 {
+    let best = NONE
+    let top = pivot_noise(s)
+    for j in s.row.idx {
+        let ju = j.to_u64()
+        let st = s.state[ju]
+        if st == BASIC || st == FIXED { continue }
+        let a = sign * s.row.val[ju]
+        if a.abs() <= top || (st == AT_LOWER && a < 0.0) || (st == AT_UPPER && a > 0.0) { continue }
+        if a.abs() * (s.upper[ju] - s.lower[ju]) < gap { continue }
+        top = a.abs()
+        best = j
+    }
+    // Nothing to flip and no group to mend.
+    undo_flips(mut s)
+    best
+}
+
+/// The largest number in each row at the values at hand, weighted by `rho` and summed.
+priv fn row_sizes(s: Simplex) -> f64 {
+    let sum: f64 = 0.0
+    for i in s.rho.idx {
+        let iu = i.to_u64()
+        let top = s.x[s.n + iu].abs()
+        for k in s.ar.start[iu]..s.ar.start[iu + 1] { top = std.f64.max(top, (s.ar.value[k] * s.x[s.ar.index[k].to_u64()]).abs()) }
+        sum += s.rho.val[iu].abs() * top
+    }
+    sum
+}
+
 /// Picks the entering variable for a row that is `gap` outside its bound. Candidates before
 /// `groups[0]` in `cand` are to be flipped; those up to `groups[1]` share the final step.
 priv fn dual_ratio(mut s: Simplex, sign: f64, gap: f64) -> u32 {
     let updates = s.factor.updates
-    let tiny: f64 = if updates < 10 { 1e-9 } else if updates < 20 { 3e-8 } else { 1e-7 }
+    let tiny = s.pivot_tol * if updates < 10 { 1.0 } else if updates < 20 { 30.0 } else { 100.0 }
     s.cand.clear()
     s.cand_a.clear()
     s.cand_d.clear()

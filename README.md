@@ -99,16 +99,23 @@ Measured on an Apple M4 against HiGHS 1.16.1, with a limit of 10 seconds per mod
 | Models | | Solved | Time |
 | --- | --- | --- | --- |
 | 24 typical models: facility location, lot sizing, rosters, scheduling, routing, squad selection | HiGHS, 1 thread | 20 | 0.64 s |
-| | LinSolve, 1 thread | 20 | 0.59 s |
-| | LinSolve, 10 threads | 21 | 0.44 s |
+| | LinSolve, 1 thread | 19 | 0.61 s |
+| | LinSolve, 10 threads | 21 | 0.43 s |
 | 55 models from MIPLIB and the HiGHS test set | HiGHS, 1 thread | 32 | 1.35 s |
-| | LinSolve, 1 thread | 28 | 1.28 s |
+| | LinSolve, 1 thread | 28 | 1.31 s |
 
-LinSolve was tuned on these same models, so expect somewhat less on others. HiGHS is the stronger solver on hard models: it solved `10teams` in half a second, for example, where LinSolve had not found the best solution after ten. On 21 linear models from Netlib and Mészáros's collection of difficult ones, the average is close (0.19 s for HiGHS, 0.21 s for LinSolve), but HiGHS is faster on most of the larger ones, and needs 12 s for all of them where LinSolve needs 19 s.
+LinSolve was tuned on these same models, so expect somewhat less on others. HiGHS is the stronger solver on hard models: it solved `nu25-pr12` in under two seconds, for example, where LinSolve was not done after ten. On 21 linear models from Netlib and Mészáros's collection of difficult ones, the average is close (0.19 s for HiGHS, 0.22 s for LinSolve), but HiGHS is faster on most of the larger ones, and needs 12 s for all of them where LinSolve needs 21 s.
 
-The answers were compared with those of HiGHS on more than 12,000 small random integer models and 60,000 linear ones. The only wrong answers were on linear models with coefficients around 0.00001 or smaller next to ordinary ones.
+The answers were compared with those of HiGHS on more than 12,000 small random integer models, without a wrong one.
 
-Integer variables are exactly whole in every solution. Coefficients of a billion and more on yes/no variables are still best avoided: in a test with 6,000 small models full of them, 3 answers were wrong.
+Integer variables are exactly whole in every solution. Very large and very small numbers in one model are still best avoided, as in any solver that calculates with 16 digits. To see how far it goes, LinSolve was tested on small random models full of them, against exact results:
+
+| Models | Wrong | `Unproved` |
+| --- | --- | --- |
+| 100,000 integer models with coefficients of a million to 200 billion on yes/no variables | 1 | 5 |
+| 60,000 linear models with coefficients down to 0.0000001 next to ordinary ones | 14 | 8 |
+
+`Unproved` means that LinSolve checked its own result and could not confirm it.
 
 ## Limits
 

@@ -249,6 +249,106 @@ test "a bound just above zero is not zero for a big coefficient" {
     assert near(m.solve().objective, 56.0)
 }
 
+test "a tiny opening on a yes/no variable is not enough for a huge coefficient" {
+    // Presolve finds open[1] >= 0.00000000001.
+    let m = Model.new("tiny")
+    let open = m.vars("open", 2, kind: .Binary)
+    let a = m.var("a")
+    let b = m.var("b")
+    m.constrain("a_open", a.minus(open[0].times(2e11)).minus(open[1].times(1e11)).le(0.0))
+    m.constrain("b_open", b.minus(open[1].times(2e11)).le(3.0))
+    m.constrain("need", b.times(2.0).ge(10.0))
+    m.constrain("both", sum(open).le(2.0))
+    m.minimize(open[0].times(7000.0).plus(open[1].times(25.0)).plus(b))
+    assert near(m.solve().objective, 30.0)
+}
+
+test "a small gain on a variable that can move by billions counts" {
+    let m = Model.new("far")
+    let open = m.vars("open", 3, kind: .Binary)
+    let a = m.var("a")
+    let b = m.var("b")
+    m.constrain("a_open", a.minus(open[0].times(2e10)).le(3.0))
+    m.constrain("b_open", b.minus(open[0].times(3.7e9)).minus(open[1].times(1e10)).minus(open[2].times(3.7e9)).le(0.0))
+    m.constrain("need", a.times(0.5).plus(b).ge(100.0))
+    m.constrain("flow", a.plus(b).minus(open[1].times(1e9)).equals(1000.0))
+    m.minimize(open[0].times(160.0).plus(open[1].times(40.0)).plus(open[2].times(80.0)))
+    let s = m.solve()
+    assert s.status == .Optimal
+    assert near(s.objective, 40.0)
+}
+
+test "a cut keeps its worth next to a slack of billions" {
+    let m = Model.new("cut")
+    let x = m.vars("x", 2, kind: .Binary)
+    let f = m.vars("f", 6)
+    let cost = [2.0f64, 2.61, 1.0, 0.0, 2.38, 1.0]
+    let from_0 = [1e11f64, 0.0, 1e11, 1e11, 3.7e10, 0.0]
+    let from_1 = [1e11f64, 1e11, 0.0, 1e11, 3.7e10, 1e11]
+    let fixed = [3.0f64, 3.0, 3.0, 0.0, 0.0, 0.0]
+    for i in 0..6u64 {
+        m.constrain("open", f[i].minus(x[0].times(from_0[i])).minus(x[1].times(from_1[i])).le(fixed[i]))
+    }
+    m.constrain("much", f[3].equals(3e10))
+    m.constrain("some", sum(f).plus(f[4]).minus(f[3].times(0.5)).minus(f[5].times(0.5)).ge(1000.0))
+    m.constrain("one", sum(x).le(1.0))
+    m.minimize(sum([f[i].times(cost[i]) for i in 0..6u64]).plus(x[0].times(7.0)).plus(x[1].times(40.0)))
+    let s = m.solve()
+    assert s.status == .Optimal
+    assert near(s.objective, 7.0)
+}
+
+test "a node is not infeasible while a small entry can still mend it" {
+    let m = Model.new("mend")
+    let x = m.vars("x", 2, kind: .Binary)
+    let f = m.vars("f", 4)
+    m.constrain("f0", f[0].minus(x[0].times(1e10)).minus(x[1].times(2e10)).le(3.0))
+    m.constrain("f1", f[1].minus(x[0].times(1e10)).minus(x[1].times(3.7e9)).le(0.0))
+    m.constrain("f2", f[2].minus(x[0].times(1e10)).le(0.0))
+    m.constrain("f3", f[3].minus(x[0].times(1e10)).le(3.0))
+    m.constrain("much", f[0].minus(x[0].times(1e10)).ge(3e9))
+    m.constrain("some", x[0].times(1e9).plus(f[0].times(2.0)).plus(f[1].times(2.0)).plus(f[2].times(0.5)).ge(10.0))
+    m.constrain("more", f[0].times(0.5).plus(f[1].times(0.5)).plus(f[2].times(2.0)).plus(f[3].times(2.0)).ge(10.0))
+    m.constrain("sum", f[1].plus(f[3]).minus(x[0].times(1e9)).equals(1000.0))
+    m.constrain("one", sum(x).le(1.0))
+    m.minimize(x[0].times(400.0).plus(x[1].times(15.0)).plus(f[1]).plus(f[3].times(0.5)))
+    let s = m.solve()
+    assert s.status == .Optimal
+    // Opening x[1] leaves 3 for f[3] and the rest of the 1000 for f[1].
+    assert near(s.objective, 15.0 + 997.0 + 1.5)
+}
+
+test "tiny costs and coefficients are taken at their word" {
+    // Stopping at reduced costs of 0.0000001 gives -8.99978.
+    let m = Model.new("small")
+    let x = [
+        m.var("x0", lower: -INF)
+        m.var("x1")
+        m.var("x2", lower: -1.0, upper: 1.0)
+        m.var("x3", lower: -INF)
+        m.var("x4", lower: -INF)
+        m.var("x5", lower: -2.0, upper: 5.0)
+        m.var("x6")
+        m.var("x7")
+        m.var("x8", lower: -INF, upper: 0.498)
+        m.var("x9")
+        m.var("x10", lower: -INF)
+        m.var("x11", lower: -2.0, upper: 5.0)
+        m.var("x12", upper: 3.0)
+        m.var("x13")
+        m.var("x14")
+    ]
+    let a = x[3].times(-0.001).plus(x[5].times(1e-5)).minus(x[14].times(0.003))
+    m.constrain("a_low", a.clone().ge(0.0))
+    m.constrain("a_high", a.le(3.0))
+    m.constrain("b", x[1].times(1e-7).plus(x[3].times(1e-7)).plus(x[5].times(1e-5)).plus(x[12].times(1e-5)).plus(x[13].times(2e-7)).le(0.0))
+    m.constrain("c", x[0].times(-1e-5).minus(x[1].times(0.003)).plus(x[6].times(0.001)).plus(x[7].times(0.001)).plus(x[9].times(0.002)).minus(x[11].times(1e-5)).minus(x[12].times(3e-5)).plus(x[13].times(1e-5)).ge(-0.9908086802426733))
+    m.minimize(x[1].times(-1e-7).minus(x[2]).plus(x[3].times(0.0009999)).minus(x[5].times(1.00002)).plus(x[9]).minus(x[12].times(1e-5)).plus(x[13].times(0.6530904156949087)).plus(x[14].times(0.003)))
+    let s = m.solve()
+    assert s.status == .Optimal
+    assert near(s.objective, -9.0)
+}
+
 /// Whether the values, duals and reduced costs of `s` together prove it optimal.
 priv fn proves_itself(m: Model, s: Solution) -> bool {
     let p = m.to_problem()

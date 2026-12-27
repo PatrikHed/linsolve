@@ -593,6 +593,10 @@ priv fn shift_items(s: Solver, mut sep: Separator, mult: Vec<(u32, f64)>, sign: 
 
 /// The rounded coefficient of an integer term `a z` when the right-hand side has fraction `f0`.
 @inline priv fn mir(a: f64, f0: f64) -> f64 {
+    // A tiny coefficient may belong to a slack of billions, so it is neither rounded away nor found
+    // as the difference of two larger numbers.
+    if a < 0.0 && a > 0.5 * (f0 - 1.0) { return a / (1.0 - f0) }
+    // For the rest, this way round makes a whole result exactly whole, which `emit` looks for.
     let down = (a + 1e-12).floor()
     down + std.f64.max(a - down - f0, 0.0) / (1.0 - f0)
 }
