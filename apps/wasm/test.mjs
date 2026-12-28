@@ -79,6 +79,15 @@ const limited = stepped.solveMps(mps, { timeLimit: 1 });
 assert.equal(limited.status, "time_limit");
 assert.ok(limited.seconds > 0);
 
+// A long answer takes one solve too: no tick of the clock falls outside the time it reports.
+const many = Array.from({ length: 300 }, (_, i) => ({ name: `a_variable_with_a_long_name_${i}`, kind: "integer", upper: 3 }));
+const terms = Object.fromEntries(many.map((v, i) => [v.name, 1 + (i % 7)]));
+const before = ticks;
+const long = stepped.solveModel({ sense: "maximize", variables: many, constraints: [{ terms, upper: 100.5 }], objective: { terms } });
+assert.equal(long.status, "optimal");
+assert.ok(JSON.stringify(long).length > 8192);
+assert.equal((ticks - before) / 1e9, long.seconds + 2);
+
 stepped.dispose();
 assert.throws(() => stepped.solveMps(mps), /disposed/);
 solver.dispose();

@@ -129,7 +129,7 @@ Options are `timeLimit` in seconds, `gap` as a fraction and `nodeLimit`. A resul
 
 Calls are synchronous; run long solves in a Web Worker to keep the page responsive. WebAssembly here is single-threaded, so `solve_parallel` gives no speedup there. [apps/wasm/demo.html](apps/wasm/demo.html) is a browser example, and `node apps/wasm/test.mjs` checks the wrapper against the built `apps/wasm/linsolve.wasm`. Add `--opt z` to the build command for a smaller module.
 
-For other languages, the module exports `linsolve_solve_mps(model_ptr, model_len, options_ptr, options_len, out_ptr, out_len) -> i64`, `linsolve_solve_model` with the same arguments, and `linsolve_abi_version() -> u32`. The answer is JSON written to `out`: a non-negative return is its byte length, and a negative `r` asks for `-r - 1` bytes. Allocate with `blood_alloc(size, 16)`, free with `blood_free(ptr, size)`, and call `__wasm_call_ctors()` once. The module imports `env.linsolve_host_now_ns() -> i64` for its monotonic clock in nanoseconds.
+For other languages, the module exports `linsolve_solve_mps(model_ptr, model_len, options_ptr, options_len)`, `linsolve_solve_model` with the same arguments, and `linsolve_abi_version() -> u32`. Before a solve returns, it calls the import `env.linsolve_host_answer(ptr, len)` with the answer as JSON. Copy the bytes during that call. Allocate with `blood_alloc(size, 16)`, free with `blood_free(ptr, size)`, and call `__wasm_call_ctors()` once. The module also imports `env.linsolve_host_now_ns() -> i64` for its monotonic clock in nanoseconds.
 
 ## What it does inside
 

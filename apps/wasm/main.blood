@@ -1,9 +1,15 @@
 /// WebAssembly entry points for LinSolve. The JavaScript wrapper in `linsolve.js` drives these
-/// exports, manages output buffers and supplies the browser's monotonic clock.
+/// exports, takes the answers and supplies the browser's monotonic clock.
 namespace linsolve_wasm
 
 shareable extern service HostClock {
     fn now_ns() -> u64 = "linsolve_host_now_ns"
+}
+
+/// Gets the answer once, however long it is. The bytes are gone after the call, so the host copies
+/// them.
+shareable extern service HostAnswer {
+    fn give(json: [u8]) = "linsolve_host_answer"
 }
 
 layer HostClockLayer: linsolve.Clock needs { HostClock } {
@@ -229,30 +235,22 @@ priv fn solve_model_json(raw_model: [u8], raw_options: [u8]) -> str needs { lins
     solve_with(m, raw_options)
 }
 
-priv fn write_result(text: str, mut out: [u8]) -> i64 {
-    let bytes: [u8] = text
-    if bytes.len() > out.len() { return -(bytes.len().to_i64()) - 1 }
-    for i in 0..bytes.len() { out[i] = bytes[i] }
-    bytes.len().to_i64()
-}
-
 /// Reports the ABI version understood by the JavaScript wrapper.
 @export("linsolve_abi_version")
-pub fn abi_version() -> u32 { 1 }
+pub fn abi_version() -> u32 { 2 }
 
-/// Solves an MPS model. `options` is JSON (`timeLimit`, `gap`, `nodeLimit`). The JSON answer is
-/// written to `out`; a non-negative return is its byte length, and a negative return `r` asks for
-/// `-r - 1` bytes.
+/// Solves an MPS model. `options` is JSON (`timeLimit`, `gap`, `nodeLimit`). The host gets the JSON
+/// answer before this returns.
 @export("linsolve_solve_mps")
-pub fn solve_mps(mps: [u8], options: [u8], mut out: [u8]) -> i64 needs { HostClock } {
+pub fn solve_mps(mps: [u8], options: [u8]) needs { HostAnswer, HostClock } {
     let text = provide { HostClockLayer } { solve_mps_json(mps, options) }
-    write_result(text, mut out)
+    HostAnswer.give(text)
 }
 
 /// Solves a JSON model (`variables`, `constraints`, `objective`, optional `sense` and `name`) with
-/// JSON options. Returns the answer the same way as `linsolve_solve_mps`.
+/// JSON options. Answers the same way as `linsolve_solve_mps`.
 @export("linsolve_solve_model")
-pub fn solve_model(model: [u8], options: [u8], mut out: [u8]) -> i64 needs { HostClock } {
+pub fn solve_model(model: [u8], options: [u8]) needs { HostAnswer, HostClock } {
     let text = provide { HostClockLayer } { solve_model_json(model, options) }
-    write_result(text, mut out)
+    HostAnswer.give(text)
 }

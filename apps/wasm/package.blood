@@ -4,7 +4,7 @@ Package {
     caps: [.Scheduler]
     deps: [Dep { name: "linsolve", caps: [.Scheduler] }]
     ffi: Ffi {
-        symbols: ["linsolve_abi_version", "linsolve_solve_mps", "linsolve_solve_model", "linsolve_host_now_ns"]
+        symbols: ["linsolve_abi_version", "linsolve_solve_mps", "linsolve_solve_model", "linsolve_host_answer", "linsolve_host_now_ns"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }

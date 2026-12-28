@@ -1,4 +1,4 @@
-const ABI_VERSION = 1;
+const ABI_VERSION = 2;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -45,9 +45,13 @@ function inputBytes(value) {
 export async function loadLinSolve(options = {}) {
   const module = await compileModule(options);
   const nowNs = options.nowNs ?? defaultNowNs;
+  let answer = "";
   const instance = await WebAssembly.instantiate(module, {
     env: {
       linsolve_host_now_ns: () => clockValue(nowNs),
+      linsolve_host_answer: (ptr, length) => {
+        answer = decoder.decode(new Uint8Array(wasm.memory.buffer, ptr >>> 0, length >>> 0));
+      },
     },
   });
   const wasm = instance.exports;
@@ -57,8 +61,6 @@ export async function loadLinSolve(options = {}) {
     throw new Error(`LinSolve: wasm ABI ${version} does not match wrapper ABI ${ABI_VERSION}`);
   }
 
-  let outputPtr = 0;
-  let outputCapacity = 0;
   let disposed = false;
 
   function allocate(bytes) {
@@ -67,20 +69,6 @@ export async function loadLinSolve(options = {}) {
     if (ptr === 0) throw new Error("LinSolve: out of memory");
     new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
     return { ptr, size };
-  }
-
-  function ensureOutput(needed) {
-    if (outputCapacity >= needed) return;
-    if (outputPtr !== 0) wasm.blood_free(outputPtr, outputCapacity);
-    const capacity = Math.max(needed, 4096);
-    const ptr = wasm.blood_alloc(capacity, 16) >>> 0;
-    if (ptr === 0) {
-      outputPtr = 0;
-      outputCapacity = 0;
-      throw new Error("LinSolve: out of memory");
-    }
-    outputPtr = ptr;
-    outputCapacity = capacity;
   }
 
   function encodeOptions(solveOptions) {
@@ -98,30 +86,13 @@ export async function loadLinSolve(options = {}) {
     const modelInput = allocate(modelBytes);
     const optionInput = allocate(optionBytes);
     try {
-      ensureOutput(4096);
-      while (true) {
-        const written = Number(
-          wasm[exportName](
-            modelInput.ptr,
-            modelBytes.length,
-            optionInput.ptr,
-            optionBytes.length,
-            outputPtr,
-            outputCapacity,
-          ),
-        );
-        if (written < 0) {
-          ensureOutput(-written - 1);
-          continue;
-        }
-        const text = decoder.decode(new Uint8Array(wasm.memory.buffer, outputPtr, written));
-        const result = JSON.parse(text);
-        if (!result.ok) {
-          const error = result.error ?? {};
-          throw new LinSolveError(error.code ?? "error", error.message ?? "LinSolve failed", error.line ?? null);
-        }
-        return result;
+      wasm[exportName](modelInput.ptr, modelBytes.length, optionInput.ptr, optionBytes.length);
+      const result = JSON.parse(answer);
+      if (!result.ok) {
+        const error = result.error ?? {};
+        throw new LinSolveError(error.code ?? "error", error.message ?? "LinSolve failed", error.line ?? null);
       }
+      return result;
     } finally {
       wasm.blood_free(modelInput.ptr, modelInput.size);
       wasm.blood_free(optionInput.ptr, optionInput.size);
@@ -147,10 +118,6 @@ export async function loadLinSolve(options = {}) {
   }
 
   function dispose() {
-    if (disposed) return;
-    if (outputPtr !== 0) wasm.blood_free(outputPtr, outputCapacity);
-    outputPtr = 0;
-    outputCapacity = 0;
     disposed = true;
   }
 
