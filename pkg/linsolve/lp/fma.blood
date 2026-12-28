@@ -1,0 +1,13 @@
+/// `a * b + c` on vectors.
+///
+/// WebAssembly has no instruction that does it in one rounding, and doing it in software takes most
+/// of a solve. So there the product is rounded first.
+namespace linsolve.lp
+
+pub fn fma4(a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>) -> simd<f64, 4> {
+    if std.os.target() is .Wasm { std.simd.f64x4.add(std.simd.f64x4.mul(a, b), c) } else { std.simd.f64x4.fma(a, b, c) }
+}
+
+pub fn fma2(a: simd<f64, 2>, b: simd<f64, 2>, c: simd<f64, 2>) -> simd<f64, 2> {
+    if std.os.target() is .Wasm { std.simd.f64x2.add(std.simd.f64x2.mul(a, b), c) } else { std.simd.f64x2.fma(a, b, c) }
+}

@@ -143,8 +143,8 @@ pub fn SVec.square(x: SVec) -> f64 {
     let k: u64 = 0
     while k + 8 <= n {
         let (v, w) = (std.simd.f64x4.load_slice(x.val, k), std.simd.f64x4.load_slice(x.val, k + 4))
-        a = std.simd.f64x4.fma(v, v, a)
-        b = std.simd.f64x4.fma(w, w, b)
+        a = fma4(v, v, a)
+        b = fma4(w, w, b)
         k += 8
     }
     while k < n {
@@ -160,7 +160,7 @@ pub fn axpy(v: f64, x: [f64], mut y: [f64]) {
     let n = std.num.min(x.len(), y.len())
     let k: u64 = 0
     while k + 4 <= n {
-        std.simd.f64x4.store_slice(std.simd.f64x4.fma(a, std.simd.f64x4.load_slice(x, k), std.simd.f64x4.load_slice(y, k)), mut y, k)
+        std.simd.f64x4.store_slice(fma4(a, std.simd.f64x4.load_slice(x, k), std.simd.f64x4.load_slice(y, k)), mut y, k)
         k += 4
     }
     while k < n {

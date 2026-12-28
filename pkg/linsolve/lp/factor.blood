@@ -739,10 +739,10 @@ priv fn subtract_four(mut y: [f64], from: u64, to: u64, p: [f64], q: [f64], r: [
     let (a, b, c, d) = (std.simd.f64x4.splat(-u0), std.simd.f64x4.splat(-u1), std.simd.f64x4.splat(-u2), std.simd.f64x4.splat(-u3))
     let i = from
     while i + 4 <= to {
-        let v = std.simd.f64x4.fma(a, std.simd.f64x4.load_slice(p, i), std.simd.f64x4.load_slice(y, i))
-        v = std.simd.f64x4.fma(b, std.simd.f64x4.load_slice(q, i), v)
-        v = std.simd.f64x4.fma(c, std.simd.f64x4.load_slice(r, i), v)
-        v = std.simd.f64x4.fma(d, std.simd.f64x4.load_slice(s, i), v)
+        let v = fma4(a, std.simd.f64x4.load_slice(p, i), std.simd.f64x4.load_slice(y, i))
+        v = fma4(b, std.simd.f64x4.load_slice(q, i), v)
+        v = fma4(c, std.simd.f64x4.load_slice(r, i), v)
+        v = fma4(d, std.simd.f64x4.load_slice(s, i), v)
         std.simd.f64x4.store_slice(v, mut y, i)
         i += 4
     }
@@ -1048,10 +1048,10 @@ priv fn dot_four(y: [f64], from: u64, to: u64, p: [f64], q: [f64], r: [f64], s: 
     let i = from
     while i + 4 <= to {
         let v = std.simd.f64x4.load_slice(y, i)
-        a = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(p, i), a)
-        b = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(q, i), b)
-        c = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(r, i), c)
-        d = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(s, i), d)
+        a = fma4(v, std.simd.f64x4.load_slice(p, i), a)
+        b = fma4(v, std.simd.f64x4.load_slice(q, i), b)
+        c = fma4(v, std.simd.f64x4.load_slice(r, i), c)
+        d = fma4(v, std.simd.f64x4.load_slice(s, i), d)
         i += 4
     }
     let (w0, w1, w2, w3) = (std.simd.f64x4.reduce_add(a), std.simd.f64x4.reduce_add(b), std.simd.f64x4.reduce_add(c), std.simd.f64x4.reduce_add(d))
@@ -1275,7 +1275,7 @@ pub fn Factor.ftran_two(mut f: Factor, mut x: SVec, mut y: SVec) {
     let v = std.simd.f64x2.neg(std.simd.f64x2.load_slice(w, 2 * r))
     for k in 0..index.len() {
         let i = 2 * index[k].to_u64()
-        std.simd.f64x2.store_slice(std.simd.f64x2.fma(v, std.simd.f64x2.splat(value[k]), std.simd.f64x2.load_slice(w, i)), mut w, i)
+        std.simd.f64x2.store_slice(fma2(v, std.simd.f64x2.splat(value[k]), std.simd.f64x2.load_slice(w, i)), mut w, i)
     }
 }
 
@@ -1287,13 +1287,13 @@ pub fn Factor.ftran_two(mut f: Factor, mut x: SVec, mut y: SVec) {
     let n = index.len()
     let k: u64 = 0
     while k + 3 <= n {
-        a = std.simd.f64x2.fma(std.simd.f64x2.splat(value[k]), std.simd.f64x2.load_slice(w, 2 * index[k].to_u64()), a)
-        b = std.simd.f64x2.fma(std.simd.f64x2.splat(value[k + 1]), std.simd.f64x2.load_slice(w, 2 * index[k + 1].to_u64()), b)
-        c = std.simd.f64x2.fma(std.simd.f64x2.splat(value[k + 2]), std.simd.f64x2.load_slice(w, 2 * index[k + 2].to_u64()), c)
+        a = fma2(std.simd.f64x2.splat(value[k]), std.simd.f64x2.load_slice(w, 2 * index[k].to_u64()), a)
+        b = fma2(std.simd.f64x2.splat(value[k + 1]), std.simd.f64x2.load_slice(w, 2 * index[k + 1].to_u64()), b)
+        c = fma2(std.simd.f64x2.splat(value[k + 2]), std.simd.f64x2.load_slice(w, 2 * index[k + 2].to_u64()), c)
         k += 3
     }
     while k < n {
-        a = std.simd.f64x2.fma(std.simd.f64x2.splat(value[k]), std.simd.f64x2.load_slice(w, 2 * index[k].to_u64()), a)
+        a = fma2(std.simd.f64x2.splat(value[k]), std.simd.f64x2.load_slice(w, 2 * index[k].to_u64()), a)
         k += 1
     }
     std.simd.f64x2.add(std.simd.f64x2.add(a, b), c)
