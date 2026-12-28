@@ -286,15 +286,15 @@ priv fn step_basics(mut s: Simplex, change: f64, w: f64, half: f64) {
     let r: u64 = 0
     while r + 4 <= s.m {
         let k = std.simd.f64x4.load_slice(s.aq.val, r)
-        let x = std.simd.f64x4.fma(vc, k, std.simd.f64x4.load_slice(s.x_basic, r))
+        let x = fma4(vc, k, std.simd.f64x4.load_slice(s.x_basic, r))
         std.simd.f64x4.store_slice(x, mut s.x_basic, r)
         let below = std.simd.f64x4.sub(std.simd.f64x4.load_slice(s.lower_basic, r), x)
         let gap = std.simd.f64x4.max(below, std.simd.f64x4.sub(x, std.simd.f64x4.load_slice(s.upper_basic, r)))
         gap = std.simd.f64x4.select(gap > tol, gap, zero)
         std.simd.f64x4.store_slice(std.simd.f64x4.mul(gap, gap), mut s.infeas, r)
         // weight + k (k w - tau half)
-        let e = std.simd.f64x4.fma(k, vw, std.simd.f64x4.mul(vh, std.simd.f64x4.load_slice(s.tau.val, r)))
-        e = std.simd.f64x4.fma(k, e, std.simd.f64x4.load_slice(s.weight, r))
+        let e = fma4(k, vw, std.simd.f64x4.mul(vh, std.simd.f64x4.load_slice(s.tau.val, r)))
+        e = fma4(k, e, std.simd.f64x4.load_slice(s.weight, r))
         std.simd.f64x4.store_slice(std.simd.f64x4.max(e, least), mut s.weight, r)
         r += 4
     }
