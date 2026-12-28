@@ -1,6 +1,6 @@
 Package {
     name: "linsolve"
     version: "0.1.0"
-    caps: []
-    test_caps: [.Scheduler]
+    // For solve_parallel, which runs on every core.
+    caps: [.Scheduler]
 }

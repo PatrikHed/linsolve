@@ -27,11 +27,13 @@ blood run --release examples.facility.main     # an integer model on every core
 blood test --engine native
 ```
 
-The examples are in [apps/examples](apps/examples). To use the library in another package of this workspace, add `Dep { name: "linsolve" }` to its `deps`. From another repository, name the source too:
+The examples are in [apps/examples](apps/examples). To use the library in another package of this workspace, add `Dep { name: "linsolve", caps: [.Scheduler] }` to its `deps`. From another repository, name the source too:
 
 ```blood
-Dep { name: "linsolve", source: .Git { url: "https://github.com/PatrikHed/linsolve.git", branch: "main", path: "pkg/linsolve" } }
+Dep { name: "linsolve", caps: [.Scheduler], source: .Git { url: "https://github.com/PatrikHed/linsolve.git", branch: "main", path: "pkg/linsolve" } }
 ```
+
+`solve_parallel` needs `.Scheduler` to run on several cores. Blood asks for it even if you only call `solve`.
 
 Build with `--release` when speed matters.
 

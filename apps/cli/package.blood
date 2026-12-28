@@ -2,5 +2,5 @@ Package {
     name: "linsolve-cli"
     version: "0.1.0"
     entry: "linsolve_cli.main"
-    deps: [Dep { name: "linsolve" }]
+    deps: [Dep { name: "linsolve", caps: [.Scheduler] }]
 }
