@@ -729,8 +729,8 @@ pub fn Simplex.exchange(mut s: Simplex, r: u64, q: u64, side: u8) {
     }
 }
 
-pub fn Simplex.out_of_time(s: Simplex) -> bool {
-    s.deadline != std.u64.MAX && std.perf.now_ns() >= s.deadline
+pub fn Simplex.out_of_time(s: Simplex) -> bool needs { linsolve.Clock } {
+    s.deadline != std.u64.MAX && linsolve.Clock.now_ns() >= s.deadline
 }
 
 /// The largest primal infeasibility of a basic variable.
@@ -761,7 +761,7 @@ pub fn Simplex.dual_infeasibility(s: Simplex) -> f64 {
 
 /// Solves from the current basis. Changing bounds or costs between solves keeps the basis and its
 /// factors, so a small change takes few iterations.
-pub fn Simplex.solve(mut s: Simplex) -> Status {
+pub fn Simplex.solve(mut s: Simplex) -> Status needs { linsolve.Clock } {
     let status = solve_loosely(mut s)
     if status == .Optimal && s.dual_tol > FINE && s.dual_infeasibility() > FINE { sharpen(mut s) }
     status
@@ -772,7 +772,7 @@ priv const FINE: f64 = 1e-10
 
 /// Makes reduced costs right that `dual_tol` lets pass. On a column that can move by billions, even
 /// 1e-8 is worth a lot. Whatever comes of it, the solution stays as good as it was.
-priv fn sharpen(mut s: Simplex) {
+priv fn sharpen(mut s: Simplex) needs { linsolve.Clock } {
     let (tol, limit) = (s.dual_tol, s.iteration_limit)
     s.dual_tol = FINE
     s.iteration_limit = std.num.min(limit, s.iterations + 100)
@@ -786,7 +786,7 @@ priv fn sharpen(mut s: Simplex) {
     }
 }
 
-priv fn solve_loosely(mut s: Simplex) -> Status {
+priv fn solve_loosely(mut s: Simplex) -> Status needs { linsolve.Clock } {
     for j in 0..s.n + s.m {
         if s.lower[j] > s.upper[j] + s.primal_tol { return .Infeasible }
         s.cost[j] = s.true_cost[j]

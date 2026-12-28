@@ -1,0 +1,258 @@
+/// WebAssembly entry points for LinSolve. The JavaScript wrapper in `linsolve.js` drives these
+/// exports, manages output buffers and supplies the browser's monotonic clock.
+namespace linsolve_wasm
+
+shareable extern service HostClock {
+    fn now_ns() -> u64 = "linsolve_host_now_ns"
+}
+
+layer HostClockLayer: linsolve.Clock needs { HostClock } {
+    fn now_ns() -> u64 { HostClock.now_ns() }
+}
+
+@derive(Copy, Default, std.Json)
+@std.Json(rename_all: "camelCase")
+struct SolveOptions {
+    time_limit: Option<f64> = .None
+    gap: Option<f64> = .None
+    node_limit: Option<u64> = .None
+}
+
+@derive(Default, std.Json)
+@std.Json(rename_all: "camelCase")
+struct VarData {
+    name: str
+    kind: str = "continuous"
+    lower: Option<f64> = .None
+    upper: Option<f64> = .None
+}
+
+@derive(Default, std.Json)
+@std.Json(rename_all: "camelCase")
+struct RowData {
+    name: str = ""
+    terms: Map<str, f64> = Map.new()
+    lower: Option<f64> = .None
+    upper: Option<f64> = .None
+}
+
+@derive(Default, std.Json)
+@std.Json(rename_all: "camelCase")
+struct ObjectiveData {
+    terms: Map<str, f64> = Map.new()
+    constant: f64 = 0.0
+}
+
+@derive(Default, std.Json)
+@std.Json(rename_all: "camelCase")
+struct ModelData {
+    name: str = ""
+    sense: str = "minimize"
+    variables: Vec<VarData> = []
+    constraints: Vec<RowData> = []
+    objective: ObjectiveData = ObjectiveData {}
+}
+
+@derive(Show) priv struct OptionsError { message: str }
+
+@derive(Show) priv struct ModelError { message: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SolveResult {
+    ok: bool
+    status: str
+    status_label: str
+    has_solution: bool
+    objective: f64
+    bound: f64
+    gap: f64
+    nodes: u64
+    iterations: u64
+    seconds: f64
+    values: Map<str, f64>
+    row_values: Map<str, f64>
+    duals: Map<str, f64>
+    reduced_costs: Map<str, f64>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ErrorBody {
+    code: str
+    message: str
+    @std.Json(omit_empty) line: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ErrorResult {
+    ok: bool
+    error: ErrorBody
+}
+
+priv fn status_code(s: linsolve.Status) -> str {
+    match s {
+        .Optimal => "optimal"
+        .Infeasible => "infeasible"
+        .Unbounded => "unbounded"
+        .TimeLimit => "time_limit"
+        .NodeLimit => "node_limit"
+        .Unproved => "unproved"
+    }
+}
+
+priv fn kind_of(text: str) -> linsolve.Kind fails { ModelError } {
+    let kind = std.text.lower(text)
+    if kind == "continuous" { .Continuous } else if kind == "integer" { .Integer } else if kind == "binary" { .Binary } else {
+        fail ModelError { message: "variable kind must be continuous, integer or binary" }
+    }
+}
+
+priv fn expression_of(terms: Map<str, f64>, vars: Map<str, linsolve.Var>) -> linsolve.Expr fails { ModelError } {
+    let e = linsolve.Expr.new()
+    for name in terms.keys_view() {
+        let coef = terms.get(name)?? 0.0
+        match vars.lookup(name) {
+            .Some(x) => e.add_term(x, coef),
+            .None => fail ModelError { message: "unknown variable ${name}" },
+        }
+    }
+    e
+}
+
+priv fn model_of(raw: [u8]) -> linsolve.Model fails { ModelError } {
+    let data = match try std.json.decode_bytes<ModelData>(raw) {
+        .Ok(v) => v,
+        .Err(e) => fail ModelError { message: e.format_in(raw) },
+    }
+    let m = linsolve.Model.new(if data.name.is_empty() { "model" } else { data.name.clone() })
+    let vars: Map<str, linsolve.Var> = Map.new()
+    for v in data.variables {
+        if v.name.is_empty() { fail ModelError { message: "variable name must not be empty" } }
+        if vars.contains(v.name) { fail ModelError { message: "duplicate variable ${v.name}" } }
+        let opts = linsolve.VarOptions { kind: kind_of(v.kind)? }
+        if v.lower is .Some(x) { opts.lower = x }
+        if v.upper is .Some(x) { opts.upper = x }
+        let x = m.var(v.name.clone(), opts)
+        vars.insert(v.name.clone(), x)
+    }
+    let index: u64 = 0
+    for r in data.constraints {
+        let e = expression_of(r.terms, vars)?
+        if r.lower is .None && r.upper is .None {
+            fail ModelError { message: "constraint ${index + 1} needs lower, upper or both" }
+        }
+        let lo = match r.lower { .Some(x) => x, .None => -linsolve.INF }
+        let hi = match r.upper { .Some(x) => x, .None => linsolve.INF }
+        let label = if r.name.is_empty() { "c${index}" } else { r.name.clone() }
+        m.constrain(label, linsolve.Constraint { expr: move e, lower: lo, upper: hi })
+        index += 1
+    }
+    let obj = expression_of(data.objective.terms, vars)?
+    obj.constant = data.objective.constant
+    let sense = std.text.lower(data.sense)
+    if sense == "maximize" { m.maximize(obj) } else if sense == "minimize" { m.minimize(obj) } else {
+        fail ModelError { message: "sense must be minimize or maximize" }
+    }
+    m
+}
+
+priv fn options_of(raw: [u8]) -> SolveOptions fails { OptionsError } {
+    let o = if raw.len() == 0 { SolveOptions {} } else {
+        match try std.json.decode_bytes<SolveOptions>(raw) {
+            .Ok(v) => v,
+            .Err(e) => fail OptionsError { message: e.format_in(raw) },
+        }
+    }
+    let bad_time = match o.time_limit { .Some(v) => !(v >= 0.0), .None => false }
+    if bad_time { fail OptionsError { message: "timeLimit must be zero or more" } }
+    let bad_gap = match o.gap { .Some(v) => !(v >= 0.0), .None => false }
+    if bad_gap { fail OptionsError { message: "gap must be zero or more" } }
+    o
+}
+
+priv fn encode_error(move code: str, move message: str, line: Option<u64>) -> str {
+    std.json.encode(ErrorResult { ok: false, error: ErrorBody { code, message, line } })
+}
+
+priv fn result_of(m: linsolve.Model, s: linsolve.Solution) -> SolveResult {
+    let values: Map<str, f64> = Map.new()
+    for j in 0..s.values.len() { values.insert(m.var_names[j].clone(), s.values[j]) }
+    let row_values: Map<str, f64> = Map.new()
+    for i in 0..s.row_values.len() { row_values.insert(m.row_names[i].clone(), s.row_values[i]) }
+    let duals: Map<str, f64> = Map.new()
+    for i in 0..s.duals.len() { duals.insert(m.row_names[i].clone(), s.duals[i]) }
+    let reduced_costs: Map<str, f64> = Map.new()
+    for j in 0..s.reduced_costs.len() { reduced_costs.insert(m.var_names[j].clone(), s.reduced_costs[j]) }
+    SolveResult {
+        ok: true
+        status: status_code(s.status)
+        status_label: s.status.label()
+        has_solution: s.has_solution()
+        objective: s.objective
+        bound: s.bound
+        gap: s.gap()
+        nodes: s.nodes
+        iterations: s.iterations
+        seconds: s.seconds
+        values: move values
+        row_values: move row_values
+        duals: move duals
+        reduced_costs: move reduced_costs
+    }
+}
+
+priv fn solve_with(m: linsolve.Model, raw_options: [u8]) -> str needs { linsolve.Clock } {
+    let o = options_of(raw_options) catch {
+        OptionsError { message } => return encode_error("invalid_options", message, .None)
+    }
+    let opts = linsolve.Options {}
+    if o.time_limit is .Some(v) { opts.time_limit = v }
+    if o.gap is .Some(v) { opts.gap = v }
+    if o.node_limit is .Some(v) { opts.node_limit = v }
+    let s = m.solve_with_clock(opts)
+    std.json.encode(result_of(m, s))
+}
+
+priv fn solve_mps_json(mps: [u8], raw_options: [u8]) -> str needs { linsolve.Clock } {
+    let m = linsolve.read_mps(mps) catch {
+        linsolve.ParseError { line, reason } => return encode_error("invalid_mps", reason, .Some(line))
+    }
+    solve_with(m, raw_options)
+}
+
+priv fn solve_model_json(raw_model: [u8], raw_options: [u8]) -> str needs { linsolve.Clock } {
+    let m = model_of(raw_model) catch {
+        ModelError { message } => return encode_error("invalid_model", message, .None)
+    }
+    solve_with(m, raw_options)
+}
+
+priv fn write_result(text: str, mut out: [u8]) -> i64 {
+    let bytes: [u8] = text
+    if bytes.len() > out.len() { return -(bytes.len().to_i64()) - 1 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_i64()
+}
+
+/// Reports the ABI version understood by the JavaScript wrapper.
+@export("linsolve_abi_version")
+pub fn abi_version() -> u32 { 1 }
+
+/// Solves an MPS model. `options` is JSON (`timeLimit`, `gap`, `nodeLimit`). The JSON answer is
+/// written to `out`; a non-negative return is its byte length, and a negative return `r` asks for
+/// `-r - 1` bytes.
+@export("linsolve_solve_mps")
+pub fn solve_mps(mps: [u8], options: [u8], mut out: [u8]) -> i64 needs { HostClock } {
+    let text = provide { HostClockLayer } { solve_mps_json(mps, options) }
+    write_result(text, mut out)
+}
+
+/// Solves a JSON model (`variables`, `constraints`, `objective`, optional `sense` and `name`) with
+/// JSON options. Returns the answer the same way as `linsolve_solve_mps`.
+@export("linsolve_solve_model")
+pub fn solve_model(model: [u8], options: [u8], mut out: [u8]) -> i64 needs { HostClock } {
+    let text = provide { HostClockLayer } { solve_model_json(model, options) }
+    write_result(text, mut out)
+}

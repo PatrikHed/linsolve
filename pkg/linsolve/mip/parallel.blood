@@ -7,7 +7,7 @@
 namespace linsolve.mip
 
 /// Like `solve`, on every thread `Tasks` offers.
-pub fn solve_parallel(p: linsolve.lp.Problem, start: [f64], o: Options) -> Outcome needs { std.tasks.Tasks } {
+pub fn solve_parallel(p: linsolve.lp.Problem, start: [f64], o: Options) -> Outcome needs { linsolve.Clock, std.tasks.Tasks } {
     let small = presolve(p)
     if small.p.col_count() == 0 || small.infeasible { return without_search(small, o) }
     let s = begin(std.mem.replace(mut small.p, linsolve.lp.Problem.new()), o)
@@ -31,7 +31,7 @@ pub fn solve_parallel(p: linsolve.lp.Problem, start: [f64], o: Options) -> Outco
 }
 
 /// Finishes the search of `s` with a team of workers.
-priv fn share_tree(mut s: Solver, round: u64) -> Status needs { std.tasks.Tasks } {
+priv fn share_tree(mut s: Solver, round: u64) -> Status needs { linsolve.Clock, std.tasks.Tasks } {
     // More workers than threads, so that fast cores can take on more of them than slow ones.
     let threads = std.tasks.Tasks.width()
     if threads <= 1 {

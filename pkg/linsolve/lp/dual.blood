@@ -6,7 +6,7 @@ namespace linsolve.lp
 
 /// Brings the basis to primal feasibility while keeping it dual feasible for `cost`. `.Optimal`
 /// means optimal for `cost`, which may differ from the true costs when `shifted` is set.
-pub fn Simplex.dual_simplex(mut s: Simplex, perturb: bool) -> Status {
+pub fn Simplex.dual_simplex(mut s: Simplex, perturb: bool) -> Status needs { linsolve.Clock } {
     if !s.factored || s.factor.is_stale() { s.refactor() }
     if perturb { perturb_costs(mut s) }
     let _ = s.compute_dual()
@@ -128,7 +128,7 @@ priv fn needs_phase_one(s: Simplex) -> bool {
 
 /// Finds a dual feasible basis by solving a boxed problem whose optimum is zero exactly when one
 /// exists. When none does, `dual_loop` shifts the offending costs and the primal simplex decides.
-priv fn phase_one(mut s: Simplex) -> Status {
+priv fn phase_one(mut s: Simplex) -> Status needs { linsolve.Clock } {
     let nn = s.n + s.m
     let lower = s.lower.clone()
     let upper = s.upper.clone()
@@ -379,13 +379,13 @@ priv fn choose_row(mut s: Simplex) -> u64 {
     best
 }
 
-priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status {
+priv fn dual_loop(mut s: Simplex, phase: Phase) -> Status needs { linsolve.Clock } {
     let status = dual_steps(mut s, phase)
     store_basics(mut s)
     status
 }
 
-priv fn dual_steps(mut s: Simplex, phase: Phase) -> Status {
+priv fn dual_steps(mut s: Simplex, phase: Phase) -> Status needs { linsolve.Clock } {
     s.split_rows()
     dual_refresh(mut s)
     // When to look at the cutoff again.

@@ -19,7 +19,7 @@ priv const HEAVY: f64 = 32.0
 
 /// Leaves the cuts out of the tree when the levels they save do not make up for slower LPs. `plain`
 /// is the basis the root had without them. Decides by counted work, so that every run agrees.
-pub fn weigh_cuts(mut s: Solver, plain: [u8]) {
+pub fn weigh_cuts(mut s: Solver, plain: [u8]) needs { linsolve.Clock } {
     if s.best == INF || s.sep.id.len() == s.sep.m || plain.len() != s.sep.n + s.sep.m { return }
     // Light cuts cannot make much of a difference.
     if (s.sep.rows.index.len() - s.rows.index.len()) * 2 < s.rows.index.len() { return }
@@ -59,7 +59,7 @@ pub fn weigh_cuts(mut s: Solver, plain: [u8]) {
 
 /// Branches on some of the fractional columns of a solved LP. Gives up once it is clear that a child
 /// costs less than `enough`.
-priv fn try_branches(mut s: Solver, mut lp: linsolve.lp.Simplex, limit: f64, enough: f64) -> Trial {
+priv fn try_branches(mut s: Solver, mut lp: linsolve.lp.Simplex, limit: f64, enough: f64) -> Trial needs { linsolve.Clock } {
     let list: Vec<u64> = [j for j in 0..s.p.col_count() if s.p.integer[j] && (lp.value(j) - lp.value(j).round()).abs() > 1e-6]
     let none = Trial { work: 0.0, levels: INF }
     if list.len() == 0 { return none }

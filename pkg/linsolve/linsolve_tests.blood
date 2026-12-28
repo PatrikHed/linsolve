@@ -439,3 +439,17 @@ test "duals of random linear models prove them optimal" (seed: u64) {
         assert proves_itself(m, m.solve())
     }
 }
+
+layer FrozenClock: Clock {
+    fn now_ns() -> u64 { 0 }
+}
+
+test "a custom clock supplies the elapsed time" {
+    let m = Model.new("clocked")
+    let x = m.var("x", upper: 5.0)
+    m.maximize(x)
+    let s = provide { FrozenClock } { m.solve_with_clock() }
+    assert s.status == .Optimal
+    assert s.seconds == 0.0
+    assert near(s.objective, 5.0)
+}

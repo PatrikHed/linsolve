@@ -11,7 +11,7 @@ priv struct Reach {
 /// Tries both values of the binaries at the root. A value that cannot be is ruled out, bounds that
 /// follow from both values hold always, and a continuous bound that differs between them becomes one
 /// that depends on the binary. Returns `false` when the problem has no solution.
-pub fn probe_binaries(mut s: Solver) -> bool {
+pub fn probe_binaries(mut s: Solver) -> bool needs { linsolve.Clock } {
     let n = s.p.col_count()
     let list: Vec<(u32, u32)> = []
     for j in 0..n {

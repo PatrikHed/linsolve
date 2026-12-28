@@ -1,0 +1,13 @@
+{
+  "name": "linsolve-wasm",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "linsolve.js",
+  "types": "linsolve.d.ts",
+  "exports": {
+    ".": {
+      "types": "./linsolve.d.ts",
+      "default": "./linsolve.js"
+    }
+  }
+}

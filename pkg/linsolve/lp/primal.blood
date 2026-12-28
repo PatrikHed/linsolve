@@ -4,7 +4,7 @@ namespace linsolve.lp
 
 /// Improves a primal feasible basis until no reduced cost has the wrong sign. With `careful`,
 /// bounds are not perturbed when the steps stall.
-pub fn Simplex.primal_simplex(mut s: Simplex, careful: bool) -> Status {
+pub fn Simplex.primal_simplex(mut s: Simplex, careful: bool) -> Status needs { linsolve.Clock } {
     let nn = s.n + s.m
     for j in 0..nn { s.devex[j] = 1.0 }
     s.split_rows()

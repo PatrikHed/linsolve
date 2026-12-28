@@ -101,7 +101,12 @@ pub fn Solution.gap(s: Solution) -> f64 {
 /// Solves the model on the calling thread. The model stays as it is, so change it and solve again as
 /// often as you like.
 pub fn Model.solve(m: Model, o: Options = .{}) -> Solution {
-    let start = std.perf.now_ns()
+    provide { Clock.System } { m.solve_with_clock(o) }
+}
+
+/// Like `solve`, with the given clock for time limits and `Solution.seconds`.
+pub fn Model.solve_with_clock(m: Model, o: Options = .{}) -> Solution needs { Clock } {
+    let start = Clock.now_ns()
     let p = m.to_problem()
     let s = if p.has_integers() { from_mip(p, mip.solve(p, start_of(m), mip_options(o, start))) } else { solve_linear(p, deadline_of(o, start)) }
     finish(m, p, start, move s)
@@ -111,7 +116,12 @@ pub fn Model.solve(m: Model, o: Options = .{}) -> Solution {
 /// provides with `provide { std.tasks.PoolTasks } { ... }`. Pays off for searches that take a second
 /// or more. Models without integer variables gain nothing.
 pub fn Model.solve_parallel(m: Model, o: Options = .{}) -> Solution needs { std.tasks.Tasks } {
-    let start = std.perf.now_ns()
+    provide { Clock.System } { m.solve_parallel_with_clock(o) }
+}
+
+/// Like `solve_parallel`, with the given clock for time limits and `Solution.seconds`.
+pub fn Model.solve_parallel_with_clock(m: Model, o: Options = .{}) -> Solution needs { Clock, std.tasks.Tasks } {
+    let start = Clock.now_ns()
     let p = m.to_problem()
     let s = if p.has_integers() { from_mip(p, mip.solve_parallel(p, start_of(m), mip_options(o, start))) } else { solve_linear(p, deadline_of(o, start)) }
     finish(m, p, start, move s)
@@ -125,7 +135,7 @@ priv fn deadline_of(o: Options, start: u64) -> u64 { if o.time_limit < 1e9 { sta
 priv fn mip_options(o: Options, start: u64) -> mip.Options { .{ deadline: deadline_of(o, start), node_limit: o.node_limit, rel_gap: o.gap } }
 
 /// Turns a minimisation's solution into the model's.
-priv fn finish(m: Model, p: lp.Problem, start: u64, move s: Solution) -> Solution {
+priv fn finish(m: Model, p: lp.Problem, start: u64, move s: Solution) -> Solution needs { Clock } {
     if m.sense == .Maximize {
         s.objective = 0.0 - s.objective
         s.bound = 0.0 - s.bound
@@ -137,7 +147,7 @@ priv fn finish(m: Model, p: lp.Problem, start: u64, move s: Solution) -> Solutio
     for v in mut s.duals { v += 0.0 }
     for v in mut s.reduced_costs { v += 0.0 }
     if s.values.len() > 0 { s.row_values = p.activity(s.values) }
-    s.seconds = (std.perf.now_ns() - start).to_f64() / 1e9
+    s.seconds = (Clock.now_ns() - start).to_f64() / 1e9
     s
 }
 
@@ -155,7 +165,7 @@ priv fn empty_solution(status: Status, bound: f64) -> Solution {
 /// written, and hardly takes any steps. When the simplified model has no optimum, the second solve
 /// starts afresh, as simplifying may turn a near miss into an infeasible model. That one's verdict
 /// stands only if the second solve reaches none.
-priv fn solve_linear(p: lp.Problem, deadline: u64) -> Solution {
+priv fn solve_linear(p: lp.Problem, deadline: u64) -> Solution needs { Clock } {
     let small = mip.presolve(p)
     let s = lp.Simplex.new(p)
     s.deadline = deadline
@@ -203,7 +213,7 @@ priv fn solve_linear(p: lp.Problem, deadline: u64) -> Solution {
 /// coefficients are tiny. Mostly the basis is right already and this only checks it. Goes back to the
 /// last good optimum when a step takes long or makes matters worse. What is still far off then is no
 /// optimum at all.
-priv fn polish(mut s: lp.Simplex, p: lp.Problem) -> lp.Status {
+priv fn polish(mut s: lp.Simplex, p: lp.Problem) -> lp.Status needs { Clock } {
     s.wary = true
     for tol in [1e-9f64, 1e-11, 1e-13] {
         let error = error_of(s, p)

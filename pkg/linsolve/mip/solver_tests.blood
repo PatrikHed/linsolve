@@ -54,7 +54,7 @@ priv fn random_problem(mut r: Noise, n: u64, ints: u64, m: u64) -> linsolve.lp.P
 }
 
 /// The best objective over all integer points, `INF` when there is none.
-priv fn try_all(p: linsolve.lp.Problem, ints: u64) -> f64 {
+priv fn try_all(p: linsolve.lp.Problem, ints: u64) -> f64 needs { linsolve.Clock } {
     let n = p.col_count()
     let best = INF
     let x = p.lower.clone()
@@ -78,7 +78,7 @@ priv fn try_all(p: linsolve.lp.Problem, ints: u64) -> f64 {
     best
 }
 
-priv fn agrees(p: linsolve.lp.Problem, ints: u64) -> bool {
+priv fn agrees(p: linsolve.lp.Problem, ints: u64) -> bool needs { linsolve.Clock } {
     let want = try_all(p, ints)
     let r = solve(p, [], .{ rel_gap: 0.0 })
     if want == INF { return r.status == .Infeasible && r.x.len() == 0 }
@@ -86,18 +86,22 @@ priv fn agrees(p: linsolve.lp.Problem, ints: u64) -> bool {
 }
 
 test "whole-number problems match trying every point" (seed: u64) {
-    let r = Noise { s: seed | 1 }
-    for round in 0..150u64 {
-        let p = random_problem(mut r, 6, 6, 1 + round % 5)
-        assert agrees(p, 6)
+    provide { linsolve.Clock.System } {
+        let r = Noise { s: seed | 1 }
+        for round in 0..150u64 {
+            let p = random_problem(mut r, 6, 6, 1 + round % 5)
+            assert agrees(p, 6)
+        }
     }
 }
 
 test "mixed problems match trying every point" (seed: u64) {
-    let r = Noise { s: seed | 1 }
-    for round in 0..60u64 {
-        let p = random_problem(mut r, 7, 4, 1 + round % 6)
-        assert agrees(p, 4)
+    provide { linsolve.Clock.System } {
+        let r = Noise { s: seed | 1 }
+        for round in 0..60u64 {
+            let p = random_problem(mut r, 7, 4, 1 + round % 6)
+            assert agrees(p, 4)
+        }
     }
 }
 
@@ -116,10 +120,12 @@ priv fn covering_problem(mut r: Noise, n: u64, m: u64) -> linsolve.lp.Problem {
 }
 
 test "columns that stand in for each other are not taken for pairs" (seed: u64) {
-    let r = Noise { s: seed * 31 + 5 }
-    for round in 0..80u64 {
-        let p = covering_problem(mut r, 9, 2 + round % 8)
-        assert agrees(p, 9)
+    provide { linsolve.Clock.System } {
+        let r = Noise { s: seed * 31 + 5 }
+        for round in 0..80u64 {
+            let p = covering_problem(mut r, 9, 2 + round % 8)
+            assert agrees(p, 9)
+        }
     }
 }
 
@@ -167,11 +173,13 @@ priv fn road_problem(mut r: Noise, places: u64, paired: bool) -> (linsolve.lp.Pr
 }
 
 test "opening roads matches trying every set of them" (seed: u64) {
-    let r = Noise { s: seed * 77 + 3 }
-    for round in 0..24u64 {
-        let (p, ints) = road_problem(mut r, 3 + round % 3, round % 4 == 3)
-        // Not the biggest, which have too many sets to try.
-        assert ints > 10 || agrees(p, ints)
+    provide { linsolve.Clock.System } {
+        let r = Noise { s: seed * 77 + 3 }
+        for round in 0..24u64 {
+            let (p, ints) = road_problem(mut r, 3 + round % 3, round % 4 == 3)
+            // Not the biggest, which have too many sets to try.
+            assert ints > 10 || agrees(p, ints)
+        }
     }
 }
 
@@ -205,16 +213,18 @@ priv fn way_round(mut r: Noise) -> linsolve.lp.Problem {
 }
 
 test "cuts see that a way to every place has to be open" {
-    let r = Noise { s: 11 }
-    let steps: u64 = 0
-    for _ in 0..4u64 {
-        let p = way_round(mut r)
-        let s = solve(p, [], .{ rel_gap: 0.0 })
-        assert s.status == .Optimal && p.violation(s.x) <= 1e-6
-        steps += s.iterations
+    provide { linsolve.Clock.System } {
+        let r = Noise { s: 11 }
+        let steps: u64 = 0
+        for _ in 0..4u64 {
+            let p = way_round(mut r)
+            let s = solve(p, [], .{ rel_gap: 0.0 })
+            assert s.status == .Optimal && p.violation(s.x) <= 1e-6
+            steps += s.iterations
+        }
+        // Without those cuts it takes 66,000.
+        assert steps <= 15_000
     }
-    // Without those cuts it takes 66,000.
-    assert steps <= 15_000
 }
 
 test "a yes/no column that is useless without another becomes that one" {
@@ -242,7 +252,7 @@ test "a yes/no column that is useless without another becomes that one" {
     let whole: u64 = 0
     for j in 0..small.p.col_count() { if small.p.integer[j] { whole += 1 } }
     assert whole <= 3
-    assert agrees(p, 6)
+    provide { linsolve.Clock.System } { assert agrees(p, 6) }
 }
 
 /// Splitting `m` sets of numbers evenly with one choice of columns: tiny, but it needs thousands of
@@ -281,7 +291,7 @@ priv fn market_split(mut r: Noise, n: u64, m: u64) -> linsolve.lp.Problem {
 test "several workers find what one finds, and always the same way" (seed: u64) {
     let r = Noise { s: seed * 104_729 + 7 }
     let p = market_split(mut r, 18, 3)
-    provide { std.tasks.PoolTasks } {
+    provide { linsolve.Clock.System, std.tasks.PoolTasks } {
         let one = solve(p, [], .{ rel_gap: 0.0 })
         let many = solve_parallel(p, [], .{ rel_gap: 0.0 })
         assert one.status == .Optimal && many.status == .Optimal
@@ -325,6 +335,7 @@ priv fn club_days(clubs: u64) -> linsolve.lp.Problem {
 }
 
 test "zero-half cuts find the odd sum of each club" {
+    provide { linsolve.Clock.System } {
     let s = begin(club_days(3), .{})
     s.commit()
     assert s.solve_lp(std.u64.MAX) == .Optimal
@@ -344,6 +355,7 @@ test "zero-half cuts find the odd sum of each club" {
             if pairs == 4 && cut.index.len() == 4 && cut.rhs == 1.0 { break true }
         } else { false }
         assert found
+    }
     }
 }
 
@@ -377,24 +389,26 @@ test "a continuous column between whole limits becomes whole" {
 }
 
 test "a basis of the simplified problem becomes an optimal one of the original" (seed: u64) {
-    let r = Noise { s: seed | 1 }
-    for round in 0..150u64 {
-        let p = random_problem(mut r, 2 + round % 9, 0, 1 + round % 7)
-        let small = presolve(p)
-        if small.infeasible { continue }
-        let first = linsolve.lp.Simplex.new(small.p)
-        if first.solve() != .Optimal { continue }
-        let state = small.restore_basis(first)
-        let basics: u64 = 0
-        for v in state { if v == linsolve.lp.BASIC { basics += 1 } }
-        assert basics == p.row_count()
-        let s = linsolve.lp.Simplex.new(p)
-        s.load_basis(state)
-        s.refactor()
-        assert s.factor.dropped.len() == 0
-        s.compute_primal()
-        s.compute_dual()
-        assert s.primal_infeasibility() <= 1e-6 && s.dual_infeasibility() <= 1e-6
+    provide { linsolve.Clock.System } {
+        let r = Noise { s: seed | 1 }
+        for round in 0..150u64 {
+            let p = random_problem(mut r, 2 + round % 9, 0, 1 + round % 7)
+            let small = presolve(p)
+            if small.infeasible { continue }
+            let first = linsolve.lp.Simplex.new(small.p)
+            if first.solve() != .Optimal { continue }
+            let state = small.restore_basis(first)
+            let basics: u64 = 0
+            for v in state { if v == linsolve.lp.BASIC { basics += 1 } }
+            assert basics == p.row_count()
+            let s = linsolve.lp.Simplex.new(p)
+            s.load_basis(state)
+            s.refactor()
+            assert s.factor.dropped.len() == 0
+            s.compute_primal()
+            s.compute_dual()
+            assert s.primal_infeasibility() <= 1e-6 && s.dual_infeasibility() <= 1e-6
+        }
     }
 }
 
@@ -450,39 +464,43 @@ priv fn least_makespan(jobs: [f64], machines: u64) -> f64 {
 }
 
 test "machines that are alike are searched once, and nothing is missed" (seed: u64) {
-    // What a probe showed for one order of the columns was once taken to hold for another.
-    let known: Vec<f64> = [3.0, 4.0, 3.0, 4.0, 4.0, 5.0]
-    let r = solve(alike_machines(known, 4), [], .{ rel_gap: 0.0 })
-    assert r.status == .Optimal && (r.objective - 7.0).abs() <= 1e-6
-    let noise = Noise { s: seed * 7919 + 1 }
-    for round in 0..40u64 {
-        let machines = 2 + round % 3
-        let jobs: Vec<f64> = [noise.whole(2, 9) for _ in 0..4 + round % 3]
-        let want = least_makespan(jobs, machines)
-        let got = solve(alike_machines(jobs, machines), [], .{ rel_gap: 0.0 })
-        assert got.status == .Optimal && (got.objective - want).abs() <= 1e-6
+    provide { linsolve.Clock.System } {
+        // What a probe showed for one order of the columns was once taken to hold for another.
+        let known: Vec<f64> = [3.0, 4.0, 3.0, 4.0, 4.0, 5.0]
+        let r = solve(alike_machines(known, 4), [], .{ rel_gap: 0.0 })
+        assert r.status == .Optimal && (r.objective - 7.0).abs() <= 1e-6
+        let noise = Noise { s: seed * 7919 + 1 }
+        for round in 0..40u64 {
+            let machines = 2 + round % 3
+            let jobs: Vec<f64> = [noise.whole(2, 9) for _ in 0..4 + round % 3]
+            let want = least_makespan(jobs, machines)
+            let got = solve(alike_machines(jobs, machines), [], .{ rel_gap: 0.0 })
+            assert got.status == .Optimal && (got.objective - want).abs() <= 1e-6
+        }
     }
 }
 
 test "the bound of an LP that was cut short is a bound" (seed: u64) {
-    let r = Noise { s: seed * 31 + 5 }
-    let cut_short: u64 = 0
-    for _ in 0..200u64 {
-        let p = random_problem(mut r, 14, 0, 9)
-        let lp = linsolve.lp.Simplex.new(p)
-        if lp.solve() != .Optimal { continue }
-        // Fixed columns are the ones the steps of the simplex keep no reduced costs for.
-        for j in 0..14u64 {
-            if r.next() % 2 == 0 { continue }
-            let at = p.lower[j] + r.whole(0, (p.upper[j] - p.lower[j]).to_i64())
-            lp.set_bounds(j, at, at)
+    provide { linsolve.Clock.System } {
+        let r = Noise { s: seed * 31 + 5 }
+        let cut_short: u64 = 0
+        for _ in 0..200u64 {
+            let p = random_problem(mut r, 14, 0, 9)
+            let lp = linsolve.lp.Simplex.new(p)
+            if lp.solve() != .Optimal { continue }
+            // Fixed columns are the ones the steps of the simplex keep no reduced costs for.
+            for j in 0..14u64 {
+                if r.next() % 2 == 0 { continue }
+                let at = p.lower[j] + r.whole(0, (p.upper[j] - p.lower[j]).to_i64())
+                lp.set_bounds(j, at, at)
+            }
+            lp.iteration_limit = lp.iterations + 1 + r.next() % 3
+            if lp.solve() != .IterationLimit { continue }
+            let bound = lp.safe_bound()
+            lp.iteration_limit = std.u64.MAX
+            cut_short += 1
+            if lp.solve() == .Optimal { assert bound <= lp.objective() + 1e-6 }
         }
-        lp.iteration_limit = lp.iterations + 1 + r.next() % 3
-        if lp.solve() != .IterationLimit { continue }
-        let bound = lp.safe_bound()
-        lp.iteration_limit = std.u64.MAX
-        cut_short += 1
-        if lp.solve() == .Optimal { assert bound <= lp.objective() + 1e-6 }
+        assert cut_short > 0
     }
-    assert cut_short > 0
 }

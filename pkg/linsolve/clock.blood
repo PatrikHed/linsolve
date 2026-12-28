@@ -1,0 +1,12 @@
+namespace linsolve
+
+/// A monotonic clock in nanoseconds, for time limits and `Solution.seconds`.
+pub shareable service Clock {
+    fn now_ns() -> u64
+}
+
+/// The machine's monotonic clock. On wasm32 it does not advance, so a wasm host supplies its own
+/// layer over the browser's clock and calls `solve_with_clock`.
+pub layer Clock.System: Clock {
+    fn now_ns() -> u64 { std.perf.now_ns() }
+}

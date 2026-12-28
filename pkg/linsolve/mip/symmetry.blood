@@ -50,7 +50,7 @@ priv const MOST_SWAPS: u64 = 200
 
 /// Finds permutations of the columns that map the model to itself, each as the image of every column,
 /// with their inverses. Leaves out those that move no integer column.
-pub fn find_symmetry(p: linsolve.lp.Problem, rows: linsolve.lp.Sparse, deadline: u64) -> Vec<Vec<u32>> {
+pub fn find_symmetry(p: linsolve.lp.Problem, rows: linsolve.lp.Sparse, deadline: u64) -> Vec<Vec<u32>> needs { linsolve.Clock } {
     let n = p.col_count()
     let m = p.row_count()
     let g = graph_of(p, rows)
@@ -80,7 +80,7 @@ pub fn find_symmetry(p: linsolve.lp.Problem, rows: linsolve.lp.Sparse, deadline:
         let c = levels[l].cell.to_u64()
         let size = levels[l].before.size[c].to_u64()
         for k in 0..size {
-            if g.work > most_work || std.perf.now_ns() >= deadline { return found }
+            if g.work > most_work || linsolve.Clock.now_ns() >= deadline { return found }
             let v = levels[l].before.order[c + k]
             if v == levels[l].member || head_of(mut leader, v) == head_of(mut leader, levels[l].member) { continue }
             g.work += n + m

@@ -127,7 +127,7 @@ priv fn merit(s: Solver, avg: Averages, j: u64, down: f64, up: f64) -> f64 {
 }
 
 /// Picks a fractional column to branch on at an LP with objective `z`.
-pub fn choose_branch(mut s: Solver, z: f64) -> Choice {
+pub fn choose_branch(mut s: Solver, z: f64) -> Choice needs { linsolve.Clock } {
     // Samples a pseudocost needs before it is trusted, and probes without progress before the search
     // for a better column ends. Heuristics want to get deep rather than to prove much.
     let reliable: f64 = if s.o.depth == 0 { 6.0 } else { 1.0 }
@@ -212,7 +212,7 @@ pub fn Solver.is_flat(s: Solver) -> bool { s.telling_probes < 0.1 * s.probes - 1
 
 /// Solves one child for a few iterations. Returns its bound, whether it is closed, and
 /// how many bounds propagation tightened.
-priv fn probe(mut s: Solver, c: u32, is_upper: bool, value: f64, limit: u64) -> (f64, bool, u64) {
+priv fn probe(mut s: Solver, c: u32, is_upper: bool, value: f64, limit: u64) -> (f64, bool, u64) needs { linsolve.Clock } {
     let mark = s.dom.trail.len()
     s.dom.tighten(s.p, c, is_upper, value)
     s.path.push(c)

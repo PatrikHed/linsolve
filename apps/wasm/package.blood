@@ -1,0 +1,10 @@
+Package {
+    name: "linsolve-wasm"
+    version: "0.1.0"
+    caps: [.Scheduler]
+    deps: [Dep { name: "linsolve", caps: [.Scheduler] }]
+    ffi: Ffi {
+        symbols: ["linsolve_abi_version", "linsolve_solve_mps", "linsolve_solve_model", "linsolve_host_now_ns"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

@@ -199,7 +199,7 @@ priv fn Flow.send(mut g: Flow, from: u32, to: u32, enough: f64, mut work: u64) -
 }
 
 /// Looks for sets of places whose roads are not open enough for what the set needs.
-priv fn separate_networks(mut s: Solver, mut sep: Separator) {
+priv fn separate_networks(mut s: Solver, mut sep: Separator) needs { linsolve.Clock } {
     let nets = std.mem.take(mut sep.networks)
     let work: u64 = 0
     let allowed: u64 = 3_000_000

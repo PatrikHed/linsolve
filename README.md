@@ -78,6 +78,8 @@ let s = provide { std.tasks.PoolTasks } { m.solve_parallel(time_limit: 60.0) }
 
 This takes the same course every time on the same number of threads, unless the time limit ends it. It only helps integer models.
 
+WebAssembly has no clock of its own. `m.solve_with_clock(o)` uses a clock from a `linsolve.Clock` layer, which is how the browser wrapper supplies time limits and `s.seconds`. `m.solve` and `m.solve_parallel` keep using the system clock.
+
 `linsolve.read_mps(bytes)` reads MPS files, `m.to_mps()` writes them, and `m.to_lp()` gives a readable listing.
 
 ## Command line
@@ -88,6 +90,46 @@ blood build linsolve_cli.main -o linsolve
 ```
 
 `./linsolve --help` lists the options.
+
+## In the browser
+
+Build the WebAssembly module and use the JavaScript wrapper in [apps/wasm](apps/wasm):
+
+```sh
+blood build linsolve_wasm.solve_mps --target wasm32-unknown-unknown --emit cdylib --release -o apps/wasm/linsolve.wasm
+```
+
+`linsolve.js` is an ES module with no dependencies. Copy it, `linsolve.d.ts` and the built `linsolve.wasm` into your site, or import them from here:
+
+```js
+import { loadLinSolve } from "./apps/wasm/linsolve.js";
+
+const solver = await loadLinSolve();
+const result = solver.solve({
+    sense: "maximize",
+    variables: [
+        { name: "bread", upper: 40 },
+        { name: "cake", kind: "integer" },
+    ],
+    constraints: [
+        { name: "oven", terms: { bread: 1, cake: 3 }, upper: 60 },
+    ],
+    objective: { terms: { bread: 2, cake: 7 } },
+}, { timeLimit: 5 });
+
+result.status        // "optimal"
+result.objective     // 140
+result.values        // { bread: 0, cake: 20 }
+result.duals         // { oven: ... } for linear models, {} for integer models
+```
+
+A variable is `continuous` (the default), `integer` or `binary`, with optional `lower` and `upper`. A constraint has `terms` and one or both of `lower` and `upper`. `solveMps(mps, options)` takes free or fixed MPS text or bytes. `solve` takes either an MPS input or a model object, and `solveModel` always takes a model object.
+
+Options are `timeLimit` in seconds, `gap` as a fraction and `nodeLimit`. A result also has `statusLabel`, `hasSolution`, `bound`, `gap`, `nodes`, `iterations`, `seconds`, `rowValues` and `reducedCosts`. `objective`, `bound` and `gap` are `null` when there is no solution. Bad input throws `LinSolveError` with `code`, `message` and, for MPS, `line`.
+
+Calls are synchronous; run long solves in a Web Worker to keep the page responsive. WebAssembly here is single-threaded, so `solve_parallel` gives no speedup there. [apps/wasm/demo.html](apps/wasm/demo.html) is a browser example, and `node apps/wasm/test.mjs` checks the wrapper against the built `apps/wasm/linsolve.wasm`. Add `--opt z` to the build command for a smaller module.
+
+For other languages, the module exports `linsolve_solve_mps(model_ptr, model_len, options_ptr, options_len, out_ptr, out_len) -> i64`, `linsolve_solve_model` with the same arguments, and `linsolve_abi_version() -> u32`. The answer is JSON written to `out`: a non-negative return is its byte length, and a negative `r` asks for `-r - 1` bytes. Allocate with `blood_alloc(size, 16)`, free with `blood_free(ptr, size)`, and call `__wasm_call_ctors()` once. The module imports `env.linsolve_host_now_ns() -> i64` for its monotonic clock in nanoseconds.
 
 ## What it does inside
 

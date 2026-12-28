@@ -36,7 +36,7 @@ priv fn wants_dive(s: Solver) -> bool {
     s.heuristic_iterations * share < s.total_iterations + 2000 / s.team
 }
 
-priv fn root_heuristics(mut s: Solver) {
+priv fn root_heuristics(mut s: Solver) needs { linsolve.Clock } {
     if s.fracs.len() == 0 { return }
     try_rounding(mut s)
     // After a restart the tree's own heuristics carry on instead.
@@ -63,7 +63,7 @@ priv fn root_heuristics(mut s: Solver) {
     }
 }
 
-priv fn tree_heuristics(mut s: Solver) {
+priv fn tree_heuristics(mut s: Solver) needs { linsolve.Clock } {
     let turn = s.heuristic_turn % 6
     s.heuristic_turn += 1
     if turn % 2 == 1 && s.o.depth < 2 {
@@ -75,7 +75,7 @@ priv fn tree_heuristics(mut s: Solver) {
 }
 
 /// Fixes integers one after the other near the LP point, propagating each time.
-priv fn fix_and_propagate(mut s: Solver) {
+priv fn fix_and_propagate(mut s: Solver) needs { linsolve.Clock } {
     let shot = s.lp.snapshot()
     let mark = s.dom.trail.len()
     let x = s.lp_point()
@@ -163,7 +163,7 @@ priv fn rank_roundings(s: Solver, kind: Dive) -> Vec<Rounding> {
 
 /// Follows one path down the tree: rounds the best candidate and those that are nearly whole, then
 /// solves the LP again.
-priv fn dive(mut s: Solver, kind: Dive) {
+priv fn dive(mut s: Solver, kind: Dive) needs { linsolve.Clock } {
     let shot = s.lp.snapshot()
     let mark = s.dom.trail.len()
     let fracs = s.fracs.clone()
@@ -233,7 +233,7 @@ priv fn dive(mut s: Solver, kind: Dive) {
 /// Searches a small problem in which many integers are fixed: those the LP has made whole, or with
 /// `near_best`, those on which the LP agrees with the best solution. Fixes fewer of them the next
 /// time if the search ends early, and more if it does not. Returns whether it ended.
-priv fn neighbourhood(mut s: Solver, near_best: bool) -> bool {
+priv fn neighbourhood(mut s: Solver, near_best: bool) -> bool needs { linsolve.Clock } {
     let list: Vec<(f64, u32, f64)> = []
     let ints: u64 = 0
     let fixed: u64 = 0

@@ -180,7 +180,7 @@ pub struct Solver {
 }
 
 /// Minimises `p`. `start` is a suggested solution with `NaN` where unknown, or empty.
-pub fn solve(p: linsolve.lp.Problem, start: [f64], o: Options) -> Outcome {
+pub fn solve(p: linsolve.lp.Problem, start: [f64], o: Options) -> Outcome needs { linsolve.Clock } {
     let small = presolve(p)
     if small.p.col_count() == 0 || small.infeasible { return without_search(small, o) }
     let s = begin(std.mem.replace(mut small.p, linsolve.lp.Problem.new()), o)
@@ -377,7 +377,7 @@ pub fn Solver.proved_bound(s: Solver) -> f64 {
     std.f64.min(std.f64.max(s.root_bound, s.round_bound(s.best - s.gap_allowed())), s.best)
 }
 
-pub fn Solver.out_of_time(s: Solver) -> bool { std.perf.now_ns() >= s.o.deadline }
+pub fn Solver.out_of_time(s: Solver) -> bool needs { linsolve.Clock } { linsolve.Clock.now_ns() >= s.o.deadline }
 
 // ---------------------------------------------------------------------------
 // LP
@@ -396,7 +396,7 @@ pub fn Solver.sync(mut s: Solver) {
 }
 
 /// Solves the LP under the current domain, for at most `limit` iterations.
-pub fn Solver.solve_lp(mut s: Solver, limit: u64) -> linsolve.lp.Status {
+pub fn Solver.solve_lp(mut s: Solver, limit: u64) -> linsolve.lp.Status needs { linsolve.Clock } {
     s.sync()
     let before = s.lp.iterations
     s.lp.iteration_limit = if limit == std.u64.MAX { limit } else { before + limit }
@@ -465,7 +465,7 @@ pub fn is_feasible(p: linsolve.lp.Problem, x: [f64]) -> bool {
 }
 
 /// Fixes the integers of `x` and lets the LP choose the rest. The domain comes back unchanged.
-pub fn Solver.complete(mut s: Solver, x: [f64]) -> bool {
+pub fn Solver.complete(mut s: Solver, x: [f64]) -> bool needs { linsolve.Clock } {
     let mark = s.dom.trail.len()
     for j in 0..x.len() {
         if !s.p.integer[j] || x[j].is_nan() { continue }
@@ -501,7 +501,7 @@ pub fn Solver.complete(mut s: Solver, x: [f64]) -> bool {
 }
 
 /// `complete`, and then back to the root LP. Returns how the search ends when that ends it.
-priv fn Solver.complete_at_root(mut s: Solver, x: [f64]) -> Option<Stage> {
+priv fn Solver.complete_at_root(mut s: Solver, x: [f64]) -> Option<Stage> needs { linsolve.Clock } {
     let root = s.lp.snapshot()
     s.complete(x)
     s.lp.restore(root)
@@ -517,7 +517,7 @@ priv fn Solver.complete_at_root(mut s: Solver, x: [f64]) -> Option<Stage> {
 // ---------------------------------------------------------------------------
 
 /// Everything up to branching: the root LP, cuts and heuristics.
-pub fn run_root(mut s: Solver, start: [f64]) -> Stage {
+pub fn run_root(mut s: Solver, start: [f64]) -> Stage needs { linsolve.Clock } {
     s.dom.wake_all()
     if !s.dom.propagate(s.p, s.rows) { return .Done { status: .Infeasible } }
     s.dom.trail.clear()
@@ -581,7 +581,7 @@ pub fn run_root(mut s: Solver, start: [f64]) -> Stage {
 }
 
 /// Plunge after plunge through the open nodes, for about `budget` LP iterations.
-pub fn explore(mut s: Solver, budget: u64) -> Stage {
+pub fn explore(mut s: Solver, budget: u64) -> Stage needs { linsolve.Clock } {
     let stop = if budget == std.u64.MAX { budget } else { s.total_iterations + budget }
     while s.resume != linsolve.lp.NONE || s.open.len() > 0 {
         let node = s.resume
@@ -838,7 +838,7 @@ priv fn fix_by_reduced_cost(mut s: Solver, z: f64) {
 
 /// Solves node `at`, whose bounds are in the domain. Returns the child to go on with, or `NONE`.
 /// `entered` says that the node comes from the heap rather than from its parent.
-priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 {
+priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 needs { linsolve.Clock } {
     let a = at.to_u64()
     s.found_here.clear()
     let first = true

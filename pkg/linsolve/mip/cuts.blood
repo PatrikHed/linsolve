@@ -119,7 +119,7 @@ priv fn separator_for(s: Solver) -> Separator {
 }
 
 /// Adds rounds of cuts to the root LP while they keep raising its bound.
-pub fn cut_loop(mut s: Solver) {
+pub fn cut_loop(mut s: Solver) needs { linsolve.Clock } {
     let sep = separator_for(s)
     let max_rounds: u64 = if s.o.depth == 0 { 200 } else { 8 }
     let first_bound = s.lp_objective()
@@ -188,7 +188,7 @@ pub fn cut_loop(mut s: Solver) {
 
 /// Cuts off the LP point of a node with cuts that hold everywhere. Returns whether any were found;
 /// the LP then needs solving again.
-pub fn cut_node(mut s: Solver) -> bool {
+pub fn cut_node(mut s: Solver) -> bool needs { linsolve.Clock } {
     let sep = std.mem.replace(mut s.sep, Separator.new())
     let found = add_round(mut s, mut sep, PATIENCE)
     s.sep = move sep
@@ -197,7 +197,7 @@ pub fn cut_node(mut s: Solver) -> bool {
 
 /// Separates the LP point and puts the best cuts into the LP. Drops cuts that have been slack
 /// `patience` times in a row.
-priv fn add_round(mut s: Solver, mut sep: Separator, patience: u32) -> bool {
+priv fn add_round(mut s: Solver, mut sep: Separator, patience: u32) -> bool needs { linsolve.Clock } {
     let n = sep.n
     let m = sep.m
     sep.x = s.lp_point()
@@ -413,7 +413,7 @@ priv fn install_lp(mut s: Solver, sep: Separator, scale: Vec<f64>) {
 // ---------------------------------------------------------------------------
 
 /// One aggregation for each basic column that should be integer and is not.
-priv fn separate_tableau(mut s: Solver, mut sep: Separator) {
+priv fn separate_tableau(mut s: Solver, mut sep: Separator) needs { linsolve.Clock } {
     let n = sep.n
     let list: Vec<(f64, u64)> = []
     for r in 0..s.lp.m {
@@ -450,7 +450,7 @@ priv fn separate_tableau(mut s: Solver, mut sep: Separator) {
 }
 
 /// Every model row on its own, in both directions.
-priv fn separate_rows(mut s: Solver, mut sep: Separator) {
+priv fn separate_rows(mut s: Solver, mut sep: Separator) needs { linsolve.Clock } {
     let m = sep.m
     let mult: Vec<(u32, f64)> = []
     for i in 0..m {
