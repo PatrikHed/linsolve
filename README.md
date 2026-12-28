@@ -129,3 +129,9 @@ Integer variables are exactly whole in every solution. Very large and very small
 - Linear constraints and objectives only, with continuous, integer and binary variables. There are no quadratic terms, semi-continuous variables or special ordered sets.
 - There is no interior-point method, so very large linear models will be slow.
 - Blood is pre-alpha. A new compiler version may need changes here.
+
+## Licence
+
+Copyright 2026 PatrikHed. LinSolve is available under the [Apache License 2.0](LICENSE).
+
+This licence also covers every earlier commit in this repository, including those from before the `LICENSE` file was added.
