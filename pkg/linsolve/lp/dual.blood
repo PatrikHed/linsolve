@@ -522,6 +522,7 @@ priv fn dual_steps(mut s: Simplex, phase: Phase) -> Status {
         let theta_p = gap_now / alpha
         if !paired { s.factor.ftran(mut s.tau, s.dens_tau, false) }
         s.dens_tau = 0.9 * s.dens_tau + 0.1 * s.tau.density()
+        s.work += (s.dens_rho + s.dens_aq + s.dens_tau) * s.m.to_f64() + s.dens_row * (s.n + s.m).to_f64()
         let w = norm / (alpha * alpha)
         let half = 2.0 / alpha
         s.lower_basic[r] = s.lower[qu]

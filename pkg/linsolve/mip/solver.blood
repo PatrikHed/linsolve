@@ -549,6 +549,7 @@ pub fn run_root(mut s: Solver, start: [f64]) -> Stage {
         }
         if s.root_bound >= s.cutoff() { return finish(s) }
     }
+    let plain = s.lp.save_basis()
     if s.o.cuts {
         cut_loop(mut s)
         if s.root_bound >= s.cutoff() { return finish(s) }
@@ -570,6 +571,7 @@ pub fn run_root(mut s: Solver, start: [f64]) -> Stage {
         if s.dom.failed { return finish(s) }
         if s.fixed_share() >= 0.1 { return .Restart }
     }
+    if s.o.depth == 0 { weigh_cuts(mut s, plain) }
     if s.o.depth == 0 { s.swaps = find_symmetry(s.p, s.rows, s.o.deadline) }
     s.nodes.push(Node { bound: s.root_bound, value: 0.0, parent: linsolve.lp.NONE, col: linsolve.lp.NONE, is_upper: false, depth: 0, basis: linsolve.lp.NONE, found: linsolve.lp.NONE, gap: 0.0, from: 0.0 })
     let id = s.keep_basis()
@@ -868,6 +870,12 @@ priv fn process(mut s: Solver, at: u32, entered: bool) -> u32 {
         }
         if status == .TimeLimit { return linsolve.lp.NONE }
         if status != .Optimal {
+            // Cuts can make an LP too hard for the numbers in it. The model's own rows are enough.
+            if s.sep.id.len() > s.sep.m {
+                shed_cuts(mut s)
+                rounds = 0
+                continue
+            }
             s.unproved = true
             return linsolve.lp.NONE
         }

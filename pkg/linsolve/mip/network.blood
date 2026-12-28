@@ -1,0 +1,304 @@
+/// Cuts for models that move something between places: flows, transport, stock over time.
+///
+/// Rows whose continuous columns leave one row and enter another are places, and those columns are
+/// the roads between them. What a set of places needs has to come in, so enough of the roads into it
+/// must be open. Good sets are minimum cuts between the outside and a place that needs something,
+/// where a road is as wide as what it carries or as far as it is open, whichever is less.
+namespace linsolve.mip
+
+/// A continuous column that takes something from one place to another. The place after the last
+/// stands for the outside.
+@derive(Copy) priv struct Road {
+    pub col: u32
+    pub from: u32
+    pub to: u32
+    /// How much one unit of the column moves.
+    pub size: f64
+}
+
+/// Places connected by roads.
+pub struct Network {
+    /// The row of each place, and what to multiply it by so that arriving counts as positive.
+    pub places: Vec<(u32, f64)>
+    pub roads: Vec<Road>
+    /// Integer columns in the rows: the place, the column and its coefficient.
+    pub whole: Vec<(u32, u32, f64)>
+}
+
+/// The least share of what a place needs that must be missing for a cut.
+priv const MISSING: f64 = 1e-2
+
+/// One end of a column: its place and what a unit brings there.
+@derive(Copy) priv struct End { pub place: u32, pub gain: f64 }
+
+/// Sorts the rows of the model into networks. Every column has at most two ends in each.
+priv fn find_networks(s: Solver) -> Vec<Network> {
+    let m = s.p.row_count()
+    let n = s.p.col_count()
+    let out: Vec<Network> = []
+    let usable: Vec<bool> = Vec.filled(m, false)
+    for i in 0..m {
+        let count: u64 = 0
+        for k in s.rows.start[i]..s.rows.start[i + 1] {
+            let j = s.rows.index[k].to_u64()
+            if !s.p.integer[j] && s.root_lower[j] < s.root_upper[j] { count += 1 }
+        }
+        usable[i] = count >= 2
+    }
+    let first: Vec<Option<End>> = Vec.filled(n, .None)
+    let second: Vec<Option<End>> = Vec.filled(n, .None)
+    for equations in [true, false] {
+        for start in 0..m {
+            if !usable[start] || (s.p.row_lower[start] == s.p.row_upper[start]) != equations { continue }
+            let net = Network { places: [], roads: [], whole: [] }
+            let cols: Vec<u32> = []
+            // Rows to try, with their factors; equations first, as they tie more down.
+            let next: Vec<(u32, f64)> = [(start.to_u32(), 1.0)]
+            let later: Vec<(u32, f64)> = []
+            while true {
+                let (row, factor) = next.pop() ?? later.pop() ?? (linsolve.lp.NONE, 0.0)
+                if row == linsolve.lp.NONE { break }
+                let i = row.to_u64()
+                if !usable[i] || factor.abs() > 1e4 || factor.abs() < 1e-4 { continue }
+                let fits = for k in s.rows.start[i]..s.rows.start[i + 1] {
+                    let j = s.rows.index[k].to_u64()
+                    if s.p.integer[j] { continue }
+                    if second[j].is_some() { break false }
+                    let .Some(e) = first[j] else { continue }
+                    let gain = factor * s.rows.value[k]
+                    if (gain + e.gain).abs() > 1e-9 * gain.abs() { break false }
+                } else { true }
+                if !fits { continue }
+                usable[i] = false
+                let place = net.places.len().to_u32()
+                net.places.push((row, factor))
+                for k in s.rows.start[i]..s.rows.start[i + 1] {
+                    let j = s.rows.index[k].to_u64()
+                    let gain = factor * s.rows.value[k]
+                    if s.p.integer[j] {
+                        net.whole.push((place, j.to_u32(), gain))
+                        continue
+                    }
+                    if first[j].is_some() {
+                        second[j] = .Some(End { place, gain })
+                        continue
+                    }
+                    first[j] = .Some(End { place, gain })
+                    cols.push(j.to_u32())
+                    for q in s.p.cols.start[j]..s.p.cols.start[j + 1] {
+                        let other = s.p.cols.index[q].to_u64()
+                        if !usable[other] { continue }
+                        let to = (other.to_u32(), -gain / s.p.cols.value[q])
+                        if s.p.row_lower[other] == s.p.row_upper[other] { next.push(to) } else { later.push(to) }
+                    }
+                }
+            }
+            // It takes roads that an integer column opens for the cuts to say anything.
+            let opens = false
+            let outside = net.places.len().to_u32()
+            for c in cols {
+                let j = c.to_u64()
+                if s.upper_by[j].len() > 0 { opens = true }
+                let a = first[j] ?? End { place: outside, gain: 0.0 }
+                let b = second[j] ?? End { place: outside, gain: 0.0 }
+                net.roads.push(if a.gain > 0.0 { Road { col: c, from: b.place, to: a.place, size: a.gain } } else { Road { col: c, from: a.place, to: b.place, size: -a.gain } })
+                first[j] = .None
+                second[j] = .None
+            }
+            if opens && net.places.len() > 1 { out.push(move net) }
+        }
+    }
+    out
+}
+
+/// A directed graph for finding minimum cuts. Edge `e ^ 1` is the reverse of edge `e`.
+priv struct Flow {
+    pub start: Vec<u64>
+    pub edges: Vec<u32>
+    pub head: Vec<u32>
+    pub room: Vec<f64>
+}
+
+priv fn Flow.new(nodes: u64, ends: [(u32, u32)]) -> Flow {
+    let start: Vec<u64> = Vec.filled(nodes + 1, 0)
+    let head: Vec<u32> = []
+    for e in ends {
+        start[e.0.to_u64() + 1] += 1
+        start[e.1.to_u64() + 1] += 1
+        head.push(e.1)
+        head.push(e.0)
+    }
+    for v in 0..nodes { start[v + 1] += start[v] }
+    let at: Vec<u64> = [start[v] for v in 0..nodes]
+    let edges: Vec<u32> = Vec.filled(head.len(), 0)
+    for e in 0..head.len() {
+        let v = head[e ^ 1].to_u64()
+        edges[at[v]] = e.to_u32()
+        at[v] += 1
+    }
+    Flow { start: move start, edges: move edges, head: move head, room: [] }
+}
+
+/// The nodes that can be reached from `from` along edges with room; or, backwards, those that can
+/// reach it. `by` gets the edge that led to each.
+priv fn Flow.reach(g: Flow, from: u32, backwards: bool, mut by: Vec<u32>, stop: u32) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(g.start.len() - 1, false)
+    seen[from.to_u64()] = true
+    let list: Vec<u32> = [from]
+    let k: u64 = 0
+    while k < list.len() && !(stop != linsolve.lp.NONE && seen[stop.to_u64()]) {
+        let v = list[k].to_u64()
+        k += 1
+        for q in g.start[v]..g.start[v + 1] {
+            let e = g.edges[q].to_u64()
+            let to = g.head[e].to_u64()
+            if seen[to] || g.room[if backwards { e ^ 1 } else { e }] <= 1e-9 { continue }
+            seen[to] = true
+            by[to] = e.to_u32()
+            list.push(to.to_u32())
+        }
+    }
+    seen
+}
+
+/// Sends flow from `from` to `to` until there is no way left or `enough` has arrived. Returns how much
+/// did.
+priv fn Flow.send(mut g: Flow, from: u32, to: u32, enough: f64, mut work: u64) -> f64 {
+    let sent: f64 = 0.0
+    let by: Vec<u32> = Vec.filled(g.start.len() - 1, linsolve.lp.NONE)
+    while sent < enough {
+        work += g.head.len()
+        let seen = g.reach(from, false, mut by, to)
+        if !seen[to.to_u64()] { break }
+        let most = enough - sent
+        let v = to
+        while v != from {
+            let e = by[v.to_u64()].to_u64()
+            most = std.f64.min(most, g.room[e])
+            v = g.head[e ^ 1]
+        }
+        v = to
+        while v != from {
+            let e = by[v.to_u64()].to_u64()
+            g.room[e] -= most
+            g.room[e ^ 1] += most
+            v = g.head[e ^ 1]
+        }
+        sent += most
+    }
+    sent
+}
+
+/// How far the integer column of `b` is from where it closes its column, or `None` when it never
+/// closes it.
+@inline priv fn opening(s: Solver, sep: Separator, b: VarBound) -> Option<f64> {
+    let y = b.y.to_u64()
+    let end = if b.slope > 0.0 { s.root_lower[y] } else { s.root_upper[y] }
+    if end.is_infinite() || (b.slope * end + b.base).abs() > 1e-9 * std.f64.max(1.0, b.base.abs()) { return .None }
+    .Some(std.f64.max((sep.x[y] - end).abs(), 0.0))
+}
+
+/// Looks for sets of places whose roads are not open enough for what the set needs.
+priv fn separate_networks(mut s: Solver, mut sep: Separator) {
+    let nets = std.mem.take(mut sep.networks)
+    let work: u64 = 0
+    let allowed: u64 = 3_000_000
+    for net in nets {
+        let outside = net.places.len().to_u32()
+        let ends: Vec<(u32, u32)> = [(r.from, r.to) for r in net.roads]
+        for w in net.whole { ends.push((outside, w.0)) }
+        for v in 0..net.places.len() { ends.push((outside, v.to_u32())) }
+        // First what has to arrive, then, with all signs changed, what has to leave.
+        for sign in [1.0f64, -1.0] {
+            let turned: Vec<(u32, u32)> = if sign > 0.0 { ends.clone() } else { [(if k < net.roads.len() { ends[k].1 } else { ends[k].0 }, if k < net.roads.len() { ends[k].0 } else { ends[k].1 }) for k in 0..ends.len()] }
+            let g = Flow.new(net.places.len() + 1, turned)
+            // What each place needs; less than nothing when it can give some.
+            let need: Vec<f64> = []
+            for p in net.places {
+                let i = p.0.to_u64()
+                let by = p.1 * sign
+                let least = if by > 0.0 { by * s.p.row_lower[i] } else { by * s.p.row_upper[i] }
+                if least == -INF {
+                    let act: f64 = 0.0
+                    for k in s.rows.start[i]..s.rows.start[i + 1] { act += s.rows.value[k] * sep.x[s.rows.index[k].to_u64()] }
+                    least = std.f64.min(by * act, 0.0)
+                }
+                need.push(least)
+            }
+            let tried: Vec<Vec<u32>> = []
+            for t in 0..net.places.len() {
+                if need[t] < 1e-6 { continue }
+                if work > allowed || s.out_of_time() { break }
+                let want = need[t]
+                g.room.clear()
+                for r in net.roads {
+                    let j = r.col.to_u64()
+                    let wide = r.size * std.f64.max(sep.x[j], 0.0)
+                    if sep.upper_by[j] is .Some(b) { if opening(s, sep, b) is .Some(open) { wide = std.f64.min(wide, std.f64.min(want, r.size * b.slope.abs()) * open) } }
+                    // Of two cuts as narrow, the one with fewer roads is better.
+                    wide += 2e-5 * want
+                    g.room.push(wide)
+                    g.room.push(0.0)
+                }
+                for w in net.whole {
+                    let a = w.2 * sign
+                    let v = sep.x[w.1.to_u64()]
+                    g.room.push(if a <= 0.0 { 0.0 } else if s.root_lower[w.1.to_u64()] == 0.0 { std.f64.min(a, want) * v } else { a * std.f64.max(v, 0.0) })
+                    g.room.push(0.0)
+                }
+                for v in need {
+                    g.room.push(std.f64.max(-v, 0.0))
+                    g.room.push(0.0)
+                }
+                let sent = g.send(outside, t.to_u32(), want, mut work)
+                if sent > want * (1.0 - MISSING) { continue }
+                // The largest set that lacks something, and the smallest.
+                let by: Vec<u32> = Vec.filled(net.places.len() + 1, linsolve.lp.NONE)
+                let near = g.reach(outside, false, mut by, linsolve.lp.NONE)
+                let far = g.reach(t.to_u32(), true, mut by, linsolve.lp.NONE)
+                for large in [true, false] {
+                    let set: Vec<u32> = [v.to_u32() for v in 0..net.places.len() if if large { !near[v] } else { far[v] }]
+                    let count = tried.len()
+                    add_new(mut tried, set)
+                    if tried.len() == count { continue }
+                    let mult: Vec<(u32, f64)> = []
+                    let total: f64 = 0.0
+                    for v in set {
+                        let p = net.places[v.to_u64()]
+                        mult.push((p.0, -sign * p.1))
+                        total += need[v.to_u64()]
+                    }
+                    work += 10 * set.len()
+                    if total > 1e-6 { cut_into(s, mut sep, mult, total) }
+                }
+            }
+        }
+    }
+    sep.networks = move nets
+}
+
+/// Cuts from the sum of `mult`, which says that `need` has to come in.
+priv fn cut_into(s: Solver, mut sep: Separator, mult: Vec<(u32, f64)>, need: f64) {
+    sum_rows(mut sep, mult)
+    sep.need = need
+    if shift_items(s, mut sep, mult, 1.0) is .Some(rhs) { clip_items(s, mut sep, rhs) }
+    if shift_items(s, mut sep, mult, 1.0) is .Some(rhs) { round_items(s, mut sep, rhs) }
+    sep.need = 0.0
+}
+
+/// Reads the items as something that has to be covered. One unit of an integer term then never needs
+/// to count for more than all of it.
+priv fn clip_items(s: Solver, mut sep: Separator, rhs0: f64) {
+    let rhs = rhs0
+    for k in 0..sep.items.len() {
+        let t = sep.items[k]
+        if t.coef <= 0.0 { continue }
+        if t.integer && t.shift == .Upper && t.cap < INF {
+            rhs -= t.coef * t.cap
+            sep.items[k] = flipped(t)
+        } else { sep.items[k].coef = 0.0 }
+    }
+    if rhs > -1e-6 { return }
+    for t in mut sep.items { if t.integer { t.coef = std.f64.max(t.coef, rhs) } }
+    emit(s, mut sep, rhs)
+}

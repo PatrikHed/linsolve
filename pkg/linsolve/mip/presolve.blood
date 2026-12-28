@@ -113,6 +113,7 @@ pub fn presolve(p: linsolve.lp.Problem) -> Presolved {
         }
         if w.lower[j] > w.upper[j] + TOL { w.infeasible = true }
     }
+    let paired = false
     for round in 0..15u64 {
         if w.infeasible { break }
         w.changes = 0
@@ -129,7 +130,12 @@ pub fn presolve(p: linsolve.lp.Problem) -> Presolved {
             merge_parallel_rows(mut w)
             if !w.linear { drop_dominated(mut w) }
         }
-        if w.changes == 0 { break }
+        if w.changes == 0 {
+            if w.linear || paired { break }
+            paired = true
+            join_pairs(mut w)
+            if w.changes == 0 { break }
+        }
     }
     if !w.infeasible && !w.linear { find_whole(mut w) }
     pack(move w)
@@ -153,7 +159,9 @@ pub fn Presolved.expand(q: Presolved, x: [f64]) -> Vec<f64> {
 /// The part of an original point that the small problem still has; empty when `x` is no such point.
 pub fn Presolved.restrict(q: Presolved, x: [f64]) -> Vec<f64> { if x.len() == q.col_count { [x[j.to_u64()] for j in q.origin] } else { [] } }
 
-priv fn pack(move w: Work) -> Presolved {
+/// The problem as it is now, with the original column of each of its columns and the original row of
+/// each of its rows.
+priv fn Work.problem(w: Work) -> (linsolve.lp.Problem, Vec<u32>, Vec<u32>) {
     let n = w.cost.len()
     let new_of: Vec<u32> = Vec.filled(n, linsolve.lp.NONE)
     let origin: Vec<u32> = []
@@ -179,9 +187,15 @@ priv fn pack(move w: Work) -> Presolved {
         p.row_upper.push(w.row_upper[i])
     }
     p.cols = by_row.transpose(origin.len())
+    (p, origin, row_origin)
+}
+
+priv fn pack(move w: Work) -> Presolved {
+    let (p, origin, row_origin) = w.problem()
     let row_count = w.rows.len()
+    let col_count = w.cost.len()
     let Work { removed, terms, infeasible, steps, kept, .. } = move w
-    Presolved { p: move p, infeasible, origin: move origin, col_count: n, row_count, removed: move removed, terms: move terms, row_origin: move row_origin, steps: move steps, kept: move kept }
+    Presolved { p: move p, infeasible, origin: move origin, col_count, row_count, removed: move removed, terms: move terms, row_origin: move row_origin, steps: move steps, kept: move kept }
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +667,87 @@ priv fn join_forced(mut w: Work, i: u64) {
         let from = if same { w.upper[k] } else { w.lower[k] }
         follow(mut w, e.col, lead.col, from - slope * w.lower[j], slope)
     }
+}
+
+/// Finds pairs of two-valued integer columns that are of no use without each other: with either at its
+/// lower value, no row needs the other to be at its upper one, and that costs nothing to change. Some
+/// best solution then has both at the same end, so one column can do for both.
+priv fn join_pairs(mut w: Work) {
+    let (p, origin, _) = w.problem()
+    let n = p.col_count()
+    let m = p.row_count()
+    let rows = p.cols.transpose(m)
+    let d = Domain.new(p)
+    d.creep = 1e-3
+    // Room in the bounds would add up along a chain of rows.
+    d.margin = 0.0
+    // Where there are some there tend to be more, so then it may take longer.
+    let stop = 1_000_000 + 10 * rows.nonzeros()
+    let any = false
+    let eager: Vec<bool> = [p.integer[j] && p.upper[j] - p.lower[j] == 1.0 && p.cost[j] >= 0.0 for j in 0..n]
+    // Per row, those among them that it may need to go up.
+    let asked: Vec<Vec<u32>> = [[] for _ in 0..m]
+    for j in 0..n {
+        if !eager[j] { continue }
+        for k in p.cols.start[j]..p.cols.start[j + 1] {
+            let i = p.cols.index[k].to_u64()
+            if wants_up(p, i, p.cols.value[k]) { asked[i].push(j.to_u32()) }
+        }
+    }
+    // The columns that each one makes useless.
+    let idle: Vec<Vec<u32>> = [[] for _ in 0..n]
+    for j in 0..n {
+        if !eager[j] { continue }
+        if d.work > (if any { 10 * stop } else { stop }) { break }
+        d.tighten(p, j.to_u32(), true, p.lower[j])
+        if d.propagate(p, rows) {
+            for t in 0..d.trail.len() {
+                let c = d.trail[t].col.to_u64()
+                for k in p.cols.start[c]..p.cols.start[c + 1] {
+                    let i = p.cols.index[k].to_u64()
+                    d.work += 1 + asked[i].len()
+                    for other in asked[i] {
+                        let o = other.to_u64()
+                        if o == j || idle[j].contains(other) { continue }
+                        d.work += p.cols.start[o + 1] - p.cols.start[o]
+                        if is_useless(p, d, o) {
+                            idle[j].push(other)
+                            any = true
+                        }
+                    }
+                }
+            }
+        }
+        d.undo_to(p, 0)
+    }
+    let gone: Vec<bool> = Vec.filled(n, false)
+    for j in 0..n {
+        for other in idle[j] {
+            let o = other.to_u64()
+            if o < j || gone[o] || gone[j] || !idle[o].contains(j.to_u32()) { continue }
+            gone[o] = true
+            follow(mut w, origin[o], origin[j], p.lower[o] - p.lower[j], 1.0)
+            w.changes += 1
+        }
+    }
+}
+
+/// Whether a column with coefficient `a` in row `i` may have to go up for the sake of the row.
+@inline priv fn wants_up(p: linsolve.lp.Problem, i: u64, a: f64) -> bool { if a > 0.0 { p.row_lower[i] > -INF } else { p.row_upper[i] < INF } }
+
+/// Whether every row holds with column `j` at its lower bound, whatever the others do within theirs.
+priv fn is_useless(p: linsolve.lp.Problem, d: Domain, j: u64) -> bool {
+    // Some row may have forced it up already; the activities then count it as being there.
+    if d.lower[j] > p.lower[j] { return false }
+    for k in p.cols.start[j]..p.cols.start[j + 1] {
+        let i = p.cols.index[k].to_u64()
+        let a = p.cols.value[k]
+        if !wants_up(p, i, a) { continue }
+        // The activity in question has the column at its lower bound.
+        let fine = if a > 0.0 { d.min_inf[i] == 0 && d.min_act[i] >= p.row_lower[i] - 1e-8 } else { d.max_inf[i] == 0 && d.max_act[i] <= p.row_upper[i] + 1e-8 }
+        if !fine { return false }
+    }
+    true
 }
 
 /// Removes a column whose bounds equation `i` implies, by putting the equation in its place in the

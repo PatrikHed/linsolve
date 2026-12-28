@@ -78,10 +78,15 @@ pub struct Separator {
     /// Whether the last round of cuts left the bound exactly where it was. Zero-half cuts are for
     /// then: they can be long, and the others do well enough while the bound moves.
     pub stalled: bool
+    /// Whether it hardly moved the bound.
+    pub slow: bool
+    pub networks: Vec<Network>
+    /// When not zero, `shift_items` writes the sum as so much that has to come in.
+    pub need: f64
 }
 
 pub fn Separator.new() -> Separator {
-    Separator { n: 0, m: 0, rows: linsolve.lp.Sparse.new(), row_lower: [], row_upper: [], row_integral: [], id: [], age: [], store: [StoredCut { cut: no_cut(), users: 1 }], pool: [], x: [], upper_by: [], lower_by: [], sum: linsolve.lp.SVec.new(0), out: linsolve.lp.SVec.new(0), items: [], cuts: [], stalled: false }
+    Separator { n: 0, m: 0, rows: linsolve.lp.Sparse.new(), row_lower: [], row_upper: [], row_integral: [], id: [], age: [], store: [StoredCut { cut: no_cut(), users: 1 }], pool: [], x: [], upper_by: [], lower_by: [], sum: linsolve.lp.SVec.new(0), out: linsolve.lp.SVec.new(0), items: [], cuts: [], stalled: false, slow: false, networks: [], need: 0.0 }
 }
 
 priv fn separator_for(s: Solver) -> Separator {
@@ -98,6 +103,7 @@ priv fn separator_for(s: Solver) -> Separator {
     sep.age = Vec.filled(m, 0)
     sep.upper_by = Vec.filled(n, .None)
     sep.lower_by = Vec.filled(n, .None)
+    sep.networks = find_networks(s)
     sep.sum = linsolve.lp.SVec.new(n)
     sep.out = linsolve.lp.SVec.new(n)
     for i in 0..m {
@@ -168,6 +174,7 @@ pub fn cut_loop(mut s: Solver) {
         } else {
             dull = 0
         }
+        sep.slow = dull > 0
         last_bound = z
         // A bound shared by many LP solutions gives way only once all of them are cut off, so go on
         // for longer when rounds cost little next to the first LP.
@@ -175,6 +182,7 @@ pub fn cut_loop(mut s: Solver) {
         sep.stalled = since > 0
         if (dull >= 5 && (since == 0 || since * 2 > first_cost)) || dull >= 20 || s.total_iterations - s.heuristic_iterations > most { break }
     }
+    sep.slow = false
     s.sep = move sep
 }
 
@@ -198,9 +206,15 @@ priv fn add_round(mut s: Solver, mut sep: Separator, patience: u32) -> bool {
     if patience == ROOT_PATIENCE { grow_older(s, mut sep) }
     from_pool(mut sep)
     from_lessons(mut s, mut sep)
-    if sep.stalled { separate_parity(mut s, mut sep) }
-    separate_tableau(mut s, mut sep)
-    separate_rows(mut s, mut sep)
+    // These say most about a network, and other cuts next to them only get in the way as long as the
+    // bound moves.
+    let before = sep.cuts.len()
+    separate_networks(mut s, mut sep)
+    if sep.slow || sep.cuts.len() == before {
+        if sep.stalled { separate_parity(mut s, mut sep) }
+        separate_tableau(mut s, mut sep)
+        separate_rows(mut s, mut sep)
+    }
     let chosen = choose_cuts(mut sep.cuts, if patience == ROOT_PATIENCE { 50 + (m + n) / 10 } else { 40 + (m + n) / 50 })
     if chosen.len() == 0 { return false }
     rebuild_lp(mut s, mut sep, move chosen, [], patience)
@@ -223,6 +237,26 @@ pub fn trim_cuts(mut s: Solver) -> bool {
     if trim { rebuild_lp(mut s, mut sep, [], [], PATIENCE) }
     s.sep = move sep
     trim
+}
+
+/// Takes every cut out of the LP and forgets it. The LP then needs a basis and solving again.
+pub fn drop_cuts(mut s: Solver) {
+    let sep = separator_for(s)
+    let scale: Vec<f64> = [s.lp.scale[j] for j in 0..sep.n + sep.m]
+    install_lp(mut s, sep, scale)
+    s.sep = move sep
+}
+
+/// Takes the cuts out of the LP but remembers them, and starts over from the slack basis.
+pub fn shed_cuts(mut s: Solver) {
+    let sep = std.mem.replace(mut s.sep, Separator.new())
+    for j in 0..sep.n { if s.lp.state[j] == linsolve.lp.BASIC { s.lp.state[j] = linsolve.lp.AT_LOWER } }
+    for i in 0..sep.id.len() {
+        s.lp.state[sep.n + i] = linsolve.lp.BASIC
+        sep.age[i] = PATIENCE
+    }
+    rebuild_lp(mut s, mut sep, [], [], PATIENCE)
+    s.sep = move sep
 }
 
 /// Puts cuts back into the LP that stored basis `id` had tight and that have left since.
@@ -491,13 +525,17 @@ priv fn extend(s: Solver, sep: Separator, mut mult: Vec<(u32, f64)>) -> bool {
     false
 }
 
-/// Sums the rows of `mult` and looks for cuts in the sum, read as `<=` and as `>=`.
-priv fn aggregate(s: Solver, mut sep: Separator, mult: Vec<(u32, f64)>) {
+priv fn sum_rows(mut sep: Separator, mult: Vec<(u32, f64)>) {
     sep.sum.clear()
     for e in mult {
         let i = e.0.to_u64()
         for k in sep.rows.start[i]..sep.rows.start[i + 1] { sep.sum.add(sep.rows.index[k], e.1 * sep.rows.value[k]) }
     }
+}
+
+/// Sums the rows of `mult` and looks for cuts in the sum, read as `<=` and as `>=`.
+priv fn aggregate(s: Solver, mut sep: Separator, mult: Vec<(u32, f64)>) {
+    sum_rows(mut sep, mult)
     if sep.sum.idx.len() > 1000 + sep.n / 10 { return }
     for sign in [1.0f64, -1.0] {
         let .Some(rhs) = shift_items(s, mut sep, mult, sign) else { continue }
@@ -566,6 +604,19 @@ priv fn shift_items(s: Solver, mut sep: Separator, mult: Vec<(u32, f64)>, sign: 
             if gap < dist - 1e-6 {
                 shift = .VarLower
                 dist = gap
+            }
+        }
+        if sep.need > 0.0 && lo > -INF {
+            // What comes in counts for itself, or for how far it is open if that is less.
+            shift = .Lower
+            dist = near_lo
+            if a < 0.0 && sep.upper_by[j] is .Some(b) {
+                if opening(s, sep, b) is .Some(open) {
+                    if std.f64.min(sep.need, -a * b.slope.abs()) * open < -a * near_lo + 1e-9 {
+                        shift = .VarUpper
+                        dist = b.slope * sep.x[b.y.to_u64()] + b.base - v
+                    }
+                }
             }
         }
         if dist == INF { return .None }

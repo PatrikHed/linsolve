@@ -1,0 +1,94 @@
+/// Whether the root's cuts are worth their weight in the search.
+///
+/// Cuts raise the bound, but dense ones can make each LP of the tree cost many times more. A few
+/// branches solved with and without them tell what both do to the time the tree takes.
+namespace linsolve.mip
+
+/// The most columns to try branching on.
+priv const TRIALS: u64 = 5
+/// How many times more an LP has to cost with cuts before leaving them out is considered.
+priv const HEAVY: f64 = 32.0
+
+/// What branching at the root does under one LP.
+@derive(Copy) priv struct Trial {
+    /// Work for one child.
+    pub work: f64
+    /// How many levels of branching it takes to reach the cutoff at this pace.
+    pub levels: f64
+}
+
+/// Leaves the cuts out of the tree when the levels they save do not make up for slower LPs. `plain`
+/// is the basis the root had without them. Decides by counted work, so that every run agrees.
+pub fn weigh_cuts(mut s: Solver, plain: [u8]) {
+    if s.best == INF || s.sep.id.len() == s.sep.m || plain.len() != s.sep.n + s.sep.m { return }
+    // Light cuts cannot make much of a difference.
+    if (s.sep.rows.index.len() - s.rows.index.len()) * 2 < s.rows.index.len() { return }
+    if s.solve_lp(std.u64.MAX) != .Optimal { return }
+    let limit = s.cutoff() - s.p.offset
+    let z = s.lp.objective()
+    if z >= limit { return }
+
+    let q = s.narrowed()
+    let bare = linsolve.lp.Simplex.new(q)
+    bare.deadline = s.o.deadline
+    bare.load_basis(plain)
+    bare.perturb = false
+    if bare.solve() != .Optimal { return }
+    s.total_iterations += bare.iterations
+    let bare_z = bare.objective()
+    let a = try_branches(mut s, mut bare, limit, INF)
+    // What an LP costs beyond its steps.
+    let base = (s.rows.index.len() + s.sep.n).to_f64()
+    let shot = s.lp.snapshot()
+    let lp = std.mem.replace(mut s.lp, move bare)
+    let b = try_branches(mut s, mut lp, limit, HEAVY * (a.work + base))
+    lp.restore(shot)
+    s.lp = move lp
+    let slower = (b.work + base) / (a.work + base)
+    if slower < HEAVY { return }
+    // The levels left shrink at least as much as the gap did.
+    let left = std.f64.min(b.levels, a.levels * (limit - z) / std.f64.max(limit - bare_z, 1e-9))
+    // Each level doubles the tree. The extra one keeps cuts when in doubt.
+    if slower.log2() < a.levels - left + 1.0 { return }
+    drop_cuts(mut s)
+    s.lp.load_basis(plain)
+    let _ = s.solve_lp(std.u64.MAX)
+    s.find_fracs()
+    s.o.cuts = false
+}
+
+/// Branches on some of the fractional columns of a solved LP. Gives up once it is clear that a child
+/// costs less than `enough`.
+priv fn try_branches(mut s: Solver, mut lp: linsolve.lp.Simplex, limit: f64, enough: f64) -> Trial {
+    let list: Vec<u64> = [j for j in 0..s.p.col_count() if s.p.integer[j] && (lp.value(j) - lp.value(j).round()).abs() > 1e-6]
+    let none = Trial { work: 0.0, levels: INF }
+    if list.len() == 0 { return none }
+    let shot = lp.snapshot()
+    let z = lp.objective()
+    let room = std.f64.max(limit - z, 1e-9)
+    let step = (list.len() + TRIALS - 1) / TRIALS
+    let count: f64 = 0.0
+    let gain: f64 = 0.0
+    let work = lp.work
+    let iterations = lp.iterations
+    lp.cutoff = limit
+    for k in 0..TRIALS {
+        if k * step >= list.len() || s.out_of_time() { break }
+        let j = list[k * step]
+        let v = lp.value(j)
+        for up in [false, true] {
+            if up { lp.set_bounds(j, v.ceil(), s.dom.upper[j]) } else { lp.set_bounds(j, s.dom.lower[j], v.floor()) }
+            lp.iteration_limit = lp.iterations + 500
+            let status = lp.solve()
+            count += 1.0
+            gain += if status == .Infeasible || status == .Cutoff { room } else { (lp.objective() - z).clamp(0.0, room) }
+            lp.set_bounds(j, s.dom.lower[j], s.dom.upper[j])
+            lp.restore(shot)
+        }
+        if enough < INF && lp.work - work < enough * count / 4.0 { break }
+    }
+    lp.iteration_limit = std.u64.MAX
+    s.total_iterations += lp.iterations - iterations
+    if count == 0.0 { return none }
+    Trial { work: (lp.work - work) / count, levels: room * count / std.f64.max(gain, 1e-9 * room) }
+}

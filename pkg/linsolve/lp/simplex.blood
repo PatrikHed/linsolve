@@ -99,6 +99,8 @@ pub struct Simplex {
     /// Whether `factor` matches `head`.
     pub factored: bool
     pub iterations: u64
+    /// Roughly how many numbers the steps have looked at.
+    pub work: f64
     /// `solve` stops with `.Cutoff` once the objective is proved to end at or above this.
     pub cutoff: f64
     pub iteration_limit: u64
@@ -296,6 +298,7 @@ priv fn build(p: Problem, move col: Vec<f64>, move row: Vec<f64>) -> Simplex {
         perturbed: false
         factored: false
         iterations: 0
+        work: 0.0
         cutoff: INF
         iteration_limit: std.u64.MAX
         deadline: std.u64.MAX
