@@ -18,7 +18,7 @@ s.whole(cake)    // 20
 
 ## Getting started
 
-You need Blood 0.0.23. The workspace pins that version, and Blood downloads it if you have another one.
+You need Blood 0.0.25. The workspace pins that version, and Blood downloads it if you have another one.
 
 ```sh
 blood run examples.diet.main                   # a linear model with shadow prices
